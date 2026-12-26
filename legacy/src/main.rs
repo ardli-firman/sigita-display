@@ -420,6 +420,21 @@ impl LegacyHost {
                     let force_zorder = !self.preview_on_primary && !overlay::is_identify_active();
                     self.browser
                         .enforce_monitor_bounds(&monitor, eff_topmost, force_zorder);
+                    let (kind, text) = if self.preview_on_primary {
+                        (
+                            DisplayStateKind::PreviewPrimary,
+                            format!("Preview aktif di {}", monitor.short_label()),
+                        )
+                    } else {
+                        (
+                            DisplayStateKind::Active,
+                            format!("Aktif di {}", monitor.short_label()),
+                        )
+                    };
+                    self.status_kind = kind;
+                    self.status_text = text.clone();
+                    self.tray.update_status(kind, &text);
+                    settings_wnd::update_status_banner(&text, self.preview_on_primary);
                     self.sync_primary_alert();
                     return;
                 }

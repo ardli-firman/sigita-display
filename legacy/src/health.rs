@@ -564,7 +564,11 @@ fn check_https_via_winhttp(
                 size_of::<u32>() as u32,
             );
         }
-        let _ = set_timeouts(session, resolve_ms, connect_ms, send_ms, recv_ms);
+        if set_timeouts(session, resolve_ms, connect_ms, send_ms, recv_ms) == 0 {
+            close_h(session);
+            FreeLibrary(hmod);
+            return None;
+        }
 
         let host_w = to_wide_null(&host);
         let conn = connect(session, host_w.as_ptr(), port, 0);

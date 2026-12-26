@@ -169,6 +169,7 @@ pub struct AjaxHealthTracker {
     page_url: String,
     endpoints: HashMap<String, EndpointHealth>,
     reported_degraded: bool,
+    degraded_set_gen: u64,
 }
 
 impl AjaxHealthTracker {
@@ -178,11 +179,17 @@ impl AjaxHealthTracker {
         self.page_url = url.to_string();
         self.endpoints.clear();
         self.reported_degraded = false;
+        self.degraded_set_gen = self.degraded_set_gen.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
         self.endpoints.clear();
         self.reported_degraded = false;
+        self.degraded_set_gen = self.degraded_set_gen.wrapping_add(1);
+    }
+
+    pub fn degraded_set_gen(&self) -> u64 {
+        self.degraded_set_gen
     }
 
     /// Memproses respons subresource WebView2 per-endpoint (isolasi penuh antar endpoint seperti
@@ -235,6 +242,7 @@ impl AjaxHealthTracker {
         entry.is_get = is_get;
         entry.last_seen = now;
 
+        let prev_ep_degraded = entry.degraded;
         if ok {
             entry.consecutive_failures = 0;
             entry.degraded = false;
@@ -243,6 +251,9 @@ impl AjaxHealthTracker {
             if entry.consecutive_failures >= 2 {
                 entry.degraded = true;
             }
+        }
+        if entry.degraded != prev_ep_degraded {
+            self.degraded_set_gen = self.degraded_set_gen.wrapping_add(1);
         }
 
         let any_degraded = self.endpoints.values().any(|e| e.degraded);
@@ -452,6 +463,10 @@ impl DisplayWindow {
 
     pub fn is_ajax_degraded(&self) -> bool {
         self.ajax_tracker.borrow().reported_degraded
+    }
+
+    pub fn ajax_degraded_gen(&self) -> u64 {
+        self.ajax_tracker.borrow().degraded_set_gen()
     }
 
     pub fn degraded_ajax_probe_info(&self) -> (Vec<String>, bool) {
@@ -1253,6 +1268,7 @@ mod tests {
         assert!(!has_unprobeable);
 
         // 5. Endpoint POST CI4 di path yang SAMA atau berbeda tetap terisolasi penuh dari GET
+        let gen_before_post = tracker.degraded_set_gen();
         assert_eq!(
             tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 500),
             None
@@ -1264,6 +1280,11 @@ mod tests {
         assert_eq!(
             tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 504),
             None
+        );
+        assert_ne!(
+            tracker.degraded_set_gen(),
+            gen_before_post,
+            "Penambahan endpoint baru yang degraded wajib menaikkan degraded_set_gen"
         );
         let (_, has_unprobeable2) = tracker.degraded_probe_info();
         assert!(has_unprobeable2);

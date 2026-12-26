@@ -82,22 +82,20 @@ impl HealthMonitor {
             .spawn(move || {
                 let (ref lock, ref cvar) = *worker_shared;
                 loop {
-                    let (mut urls, interval_secs, allow_insecure, manual_seq_opt, gen_before, should_stop) = {
+                    let (urls, mut ajax_urls, interval_secs, allow_insecure, manual_seq_opt, gen_before, should_stop) = {
                         let mut st = lock.lock().unwrap();
                         while st.target_urls.is_empty() && !st.stop {
                             st = cvar.wait(st).unwrap();
                         }
                         let m_seq = st.immediate_probe_seq.take();
-                        let mut combined = st.target_urls.clone();
-                        if m_seq.is_some() {
-                            for extra in st.extra_probe_urls.drain(..) {
-                                if !combined.contains(&extra) {
-                                    combined.push(extra);
-                                }
-                            }
-                        }
+                        let extra = if m_seq.is_some() {
+                            st.extra_probe_urls.drain(..).collect::<Vec<_>>()
+                        } else {
+                            Vec::new()
+                        };
                         (
-                            combined,
+                            st.target_urls.clone(),
+                            extra,
                             st.interval_secs.clamp(5, 60),
                             st.allow_insecure_https,
                             m_seq,
@@ -131,16 +129,13 @@ impl HealthMonitor {
                         }
                         if let Some(seq) = st.immediate_probe_seq.take() {
                             active_manual_seq = Some(seq);
-                            for extra in st.extra_probe_urls.drain(..) {
-                                if !urls.contains(&extra) {
-                                    urls.push(extra);
-                                }
-                            }
+                            ajax_urls = st.extra_probe_urls.drain(..).collect();
                         }
                     }
 
                     if !urls.is_empty() {
-                        let probe_res = check_targets_health(&urls, allow_insecure);
+                        let probe_res =
+                            check_targets_and_ajax_health(&urls, &ajax_urls, allow_insecure);
                         let (notify, notify_seq) = {
                             let mut st = lock.lock().unwrap();
                             if st.stop || st.generation != gen_before {
@@ -289,11 +284,16 @@ impl Drop for HealthMonitor {
     }
 }
 
-pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
+pub fn check_targets_and_ajax_health(
+    main_urls: &[String],
+    ajax_urls: &[String],
+    allow_insecure_https: bool,
+) -> HealthResult {
     let total_deadline = Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS);
     let mut unverified_reason: Option<String> = None;
-    for url in urls {
-        match check_url_health_inner(url, allow_insecure_https, total_deadline) {
+
+    for url in main_urls {
+        match check_url_health_inner(url, allow_insecure_https, false, total_deadline) {
             HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
             HealthResult::Unverified(r) => {
                 if unverified_reason.is_none() {
@@ -303,6 +303,21 @@ pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> Heal
             HealthResult::Healthy | HealthResult::Idle => {}
         }
     }
+
+    // Khusus endpoint AJAX (CI4/PHP): perlakukan redirect HTTP 3xx (mis. 302 ke login)
+    // sebagai `Unverified` agar Safe Reload tidak pernah disetujui oleh redirect palsu!
+    for url in ajax_urls {
+        match check_url_health_inner(url, allow_insecure_https, true, total_deadline) {
+            HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
+            HealthResult::Unverified(r) => {
+                if unverified_reason.is_none() {
+                    unverified_reason = Some(r);
+                }
+            }
+            HealthResult::Healthy | HealthResult::Idle => {}
+        }
+    }
+
     if let Some(r) = unverified_reason {
         HealthResult::Unverified(r)
     } else {
@@ -311,9 +326,15 @@ pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> Heal
 }
 
 #[cfg(test)]
+pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
+    check_targets_and_ajax_health(urls, &[], allow_insecure_https)
+}
+
+#[cfg(test)]
 pub fn check_url_health(valid_url: &str) -> HealthResult {
     check_url_health_inner(
         valid_url,
+        false,
         false,
         Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS),
     )
@@ -322,6 +343,7 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
 fn check_url_health_inner(
     valid_url: &str,
     allow_insecure_https: bool,
+    reject_redirect: bool,
     deadline: Instant,
 ) -> HealthResult {
     let Ok(parsed) = Url::parse(valid_url) else {
@@ -344,6 +366,7 @@ fn check_url_health_inner(
             port,
             &request_path(&parsed),
             allow_insecure_https,
+            reject_redirect,
             deadline,
         ) {
             return res;
@@ -358,7 +381,7 @@ fn check_url_health_inner(
         };
     }
 
-    check_http_via_tcp(host, port, &request_path(&parsed), deadline)
+    check_http_via_tcp(host, port, &request_path(&parsed), reject_redirect, deadline)
 }
 
 fn request_path(parsed: &Url) -> String {
@@ -458,7 +481,13 @@ fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, St
     Err("Server antrian tidak merespons".to_string())
 }
 
-fn check_http_via_tcp(host: &str, port: u16, path: &str, deadline: Instant) -> HealthResult {
+fn check_http_via_tcp(
+    host: &str,
+    port: u16,
+    path: &str,
+    reject_redirect: bool,
+    deadline: Instant,
+) -> HealthResult {
     let mut stream = match connect_tcp(host, port, deadline) {
         Ok(s) => s,
         Err(reason) => return HealthResult::Unhealthy(reason),
@@ -531,14 +560,25 @@ fn check_http_via_tcp(host: &str, port: u16, path: &str, deadline: Instant) -> H
         return HealthResult::Unhealthy("Server menutup koneksi tanpa respons".to_string());
     }
     let head = String::from_utf8_lossy(&collected);
-    evaluate_http_response_head(&head)
+    evaluate_http_response_head_with_mode(&head, reject_redirect)
 }
 
+#[cfg(test)]
 pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
+    evaluate_http_response_head_with_mode(response_head, false)
+}
+
+pub fn evaluate_http_response_head_with_mode(
+    response_head: &str,
+    reject_redirect: bool,
+) -> HealthResult {
     match parse_http_status_code(response_head) {
         Some(code) if code >= 400 => {
             HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {code}"))
         }
+        Some(code) if reject_redirect && (300..400).contains(&code) => HealthResult::Unverified(
+            format!("Endpoint AJAX mengembalikan redirect HTTP {code} yang belum terverifikasi"),
+        ),
         Some(code) if code >= 100 => HealthResult::Healthy,
         _ => HealthResult::Unhealthy("Respons server bukan HTTP yang valid".to_string()),
     }
@@ -571,6 +611,7 @@ fn check_https_via_winhttp(
     port: u16,
     path: &str,
     allow_insecure_https: bool,
+    reject_redirect: bool,
     deadline: Instant,
 ) -> Option<HealthResult> {
     let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
@@ -587,6 +628,8 @@ fn check_https_via_winhttp(
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x2000;
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
     const SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS: u32 = 0x3300;
+    const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+    const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
@@ -646,7 +689,10 @@ fn check_https_via_winhttp(
         if h_session.is_null() {
             return None;
         }
-        let _ = f_timeouts(h_session, resolve_ms, connect_ms, send_ms, recv_ms);
+        if f_timeouts(h_session, resolve_ms, connect_ms, send_ms, recv_ms) == 0 {
+            f_close(h_session);
+            return None;
+        }
         let protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         if f_set_opt(
             h_session,
@@ -688,6 +734,16 @@ fn check_https_via_winhttp(
             return Some(HealthResult::Unhealthy("Gagal menyiapkan permintaan HTTPS".to_string()));
         }
 
+        if reject_redirect {
+            let disable_redir = WINHTTP_DISABLE_REDIRECTS;
+            let _ = f_set_opt(
+                h_req,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                &disable_redir as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
+
         if allow_insecure_https {
             let sec_flags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
             let _ = f_set_opt(
@@ -717,6 +773,10 @@ fn check_https_via_winhttp(
                 HealthResult::Unhealthy("Gagal membaca status respons HTTPS".to_string())
             } else if status_code >= 400 {
                 HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {status_code}"))
+            } else if reject_redirect && (300..400).contains(&status_code) {
+                HealthResult::Unverified(format!(
+                    "Endpoint AJAX HTTPS mengembalikan redirect HTTP {status_code} yang belum terverifikasi"
+                ))
             } else if status_code >= 100 {
                 HealthResult::Healthy
             } else {
@@ -825,5 +885,21 @@ mod tests {
                 r + c + s + rv
             );
         }
+    }
+
+    #[test]
+    fn ajax_probe_treats_http_302_redirect_as_unverified_not_healthy() {
+        assert_eq!(
+            evaluate_http_response_head_with_mode("HTTP/1.1 302 Found\r\n", false),
+            HealthResult::Healthy
+        );
+        assert!(matches!(
+            evaluate_http_response_head_with_mode("HTTP/1.1 302 Found\r\n", true),
+            HealthResult::Unverified(_)
+        ));
+        assert_eq!(
+            evaluate_http_response_head_with_mode("HTTP/1.1 200 OK\r\n", true),
+            HealthResult::Healthy
+        );
     }
 }
