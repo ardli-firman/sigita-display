@@ -16,7 +16,8 @@ use gpui_kit::{
 use crate::app_info;
 use crate::autostart;
 use crate::config::{
-    normalize_and_validate_url, AppConfig, DisplayStateKind, MonitorSelectionMode, RuntimeStatus,
+    normalize_and_validate_url, normalize_optional_url, AppConfig, DisplayStateKind,
+    MonitorSelectionMode, RuntimeStatus,
 };
 use crate::host::SETTINGS_WINDOW_TITLE;
 use crate::instance::{self, IpcCommand, IpcResponse};
@@ -62,6 +63,7 @@ struct ModalNotice {
     title: String,
     message: String,
     confirm_preview: bool,
+    pending_preview_emergency_gen: Option<u64>,
 }
 
 struct SettingsView {
@@ -69,6 +71,7 @@ struct SettingsView {
     monitors: Vec<MonitorInfo>,
     status: RuntimeStatus,
     url_input: Entity<InputState>,
+    health_url_input: Entity<InputState>,
     log_preview: String,
     feedback: Option<(bool, String)>, // (is_error, message)
     modal: Option<ModalNotice>,
@@ -92,6 +95,12 @@ impl SettingsView {
                 .placeholder("Contoh: http://192.168.1.10:8080/antrian")
                 .default_value(initial_url)
         });
+        let initial_health_url = config.health_check_url.clone().unwrap_or_default();
+        let health_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Opsional: http://192.168.1.10:8080/api/nomor-antrian (kosong = cek URL utama)")
+                .default_value(initial_health_url)
+        });
 
         let monitors = enumerate_monitors();
         let status = fetch_live_status();
@@ -106,6 +115,7 @@ impl SettingsView {
                 title: "Layar Disembunyikan — Gagal Menyimpan Konfigurasi".to_string(),
                 message: err,
                 confirm_preview: false,
+                pending_preview_emergency_gen: None,
             })
         } else {
             None
@@ -155,6 +165,7 @@ impl SettingsView {
             monitors,
             status,
             url_input,
+            health_url_input,
             log_preview,
             feedback: None,
             modal: initial_modal,
@@ -179,6 +190,7 @@ impl SettingsView {
             title: title.into(),
             message: msg,
             confirm_preview: false,
+            pending_preview_emergency_gen: None,
         });
         if let Some(w) = window {
             w.focus(&self.modal_focus, cx);
@@ -192,13 +204,17 @@ impl SettingsView {
         let latest_status = fetch_live_status();
         if latest_status.display_enabled != prev_enabled {
             self.config.display_enabled = latest_status.display_enabled;
-            // Jika emergency hide memadamkan display saat dialog konfirmasi Preview terbuka, batalkan modalnya!
-            if !latest_status.display_enabled
-                && self
-                    .modal
-                    .as_ref()
-                    .map(|m| m.confirm_preview)
-                    .unwrap_or(false)
+        }
+        // Batalkan dialog konfirmasi Preview HANYA jika emergency_hide_gen berubah
+        // atau display_enabled baru saja berubah dari true -> false (jangan tutup saat memang sudah false!).
+        if let Some(ref modal) = self.modal {
+            if modal.confirm_preview
+                && should_cancel_preview_modal(
+                    prev_enabled,
+                    latest_status.display_enabled,
+                    modal.pending_preview_emergency_gen,
+                    latest_status.emergency_hide_gen,
+                )
             {
                 self.modal = None;
             }
@@ -310,7 +326,23 @@ impl SettingsView {
             }
         };
 
+        let raw_health = self.health_url_input.read(cx).value().to_string();
+        let normalized_health = match normalize_optional_url(&raw_health) {
+            Ok(u) => u,
+            Err(e) => {
+                self.show_modal(
+                    ModalTone::Error,
+                    "URL Cek Data/API Tidak Valid",
+                    e.to_string(),
+                    Some(window),
+                    cx,
+                );
+                return;
+            }
+        };
+
         self.config.queue_url = normalized_url;
+        self.config.health_check_url = normalized_health;
 
         if let Err(e) = self.config.save() {
             self.show_modal(
@@ -431,7 +463,23 @@ impl SettingsView {
                 }
             };
 
+            let raw_health = self.health_url_input.read(cx).value().to_string();
+            let normalized_health = match normalize_optional_url(&raw_health) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.show_modal(
+                        ModalTone::Error,
+                        "URL Cek Data/API Tidak Valid",
+                        e.to_string(),
+                        Some(window),
+                        cx,
+                    );
+                    return;
+                }
+            };
+
             self.config.queue_url = normalized_url;
+            self.config.health_check_url = normalized_health;
             if let Err(e) = self.config.save() {
                 self.show_modal(
                     ModalTone::Error,
@@ -495,19 +543,24 @@ impl SettingsView {
                 )
             };
 
+            let captured_gen = self.status.emergency_hide_gen;
             self.feedback = Some((tone == ModalTone::Warning, msg.clone()));
             self.modal = Some(ModalNotice {
                 tone,
                 title,
                 message: msg,
                 confirm_preview: true,
+                pending_preview_emergency_gen: Some(captured_gen),
             });
             window.focus(&self.modal_focus, cx);
             cx.notify();
             return;
         }
 
-        match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: false }) {
+        match instance::send_command(&IpcCommand::SetPreviewPrimary {
+            enabled: false,
+            expected_emergency_gen: None,
+        }) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
@@ -532,8 +585,15 @@ impl SettingsView {
     }
 
     fn confirm_launch_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expected_gen = self
+            .modal
+            .as_ref()
+            .and_then(|m| m.pending_preview_emergency_gen);
         self.modal = None;
-        match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: true }) {
+        match instance::send_command(&IpcCommand::SetPreviewPrimary {
+            enabled: true,
+            expected_emergency_gen: expected_gen,
+        }) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
@@ -884,9 +944,17 @@ impl Render for SettingsView {
                             .child(Input::new(&self.url_input).cleanable(true))
                             .child(
                                 div()
+                                    .pt_1()
+                                    .text_xs()
+                                    .font_medium()
+                                    .child("URL Cek Data Antrian / API SIMRS (Opsional)"),
+                            )
+                            .child(Input::new(&self.health_url_input).cleanable(true))
+                            .child(
+                                div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("Autoplay suara panggilan antrian otomatis aktif tanpa perlu klik. Jika server lokal belum siap saat boot, layar akan mencoba menyambung ulang secara otomatis."),
+                                    .child("Autoplay suara panggilan antrian otomatis aktif. Isi URL API opsional bila tampilan antrian mengambil nomor lewat refresh data terpisah agar gangguan server langsung terdeteksi."),
                             ),
                     )
                     // --- Section 2: Layar Tujuan (Motherboard / VGA External) ---
@@ -1741,4 +1809,33 @@ fn setting_stepper_row(
                         .on_click(on_inc),
                 ),
         )
+}
+
+fn should_cancel_preview_modal(
+    prev_enabled: bool,
+    latest_enabled: bool,
+    pending_gen: Option<u64>,
+    latest_gen: u64,
+) -> bool {
+    let gen_changed = pending_gen.map(|g| g != latest_gen).unwrap_or(false);
+    let turned_off = prev_enabled && !latest_enabled;
+    gen_changed || turned_off
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_cancel_preview_modal;
+
+    #[::core::prelude::v1::test]
+    fn preview_modal_survives_poller_when_display_already_disabled_and_cancels_on_emergency_hide() {
+        // Setelah emergency hide, display_enabled sudah false; saat user buka dialog Preview baru,
+        // poller 800ms TIDAK boleh langsung menutup modal bila emergency_hide_gen tidak berubah!
+        assert!(!should_cancel_preview_modal(false, false, Some(2), 2));
+        // Jika emergency hide ditekan lagi saat modal terbuka -> gen naik -> WAJIB batalkan modal!
+        assert!(should_cancel_preview_modal(false, false, Some(2), 3));
+        // Jika display baru saja dimatikan (true -> false) saat modal terbuka -> batalkan modal!
+        assert!(should_cancel_preview_modal(true, false, Some(2), 2));
+        // Jika display tetap aktif dan gen sama -> pertahankan modal!
+        assert!(!should_cancel_preview_modal(true, true, Some(2), 2));
+    }
 }

@@ -11,16 +11,19 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
     ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationCompletedEventArgs2,
     ICoreWebView2NavigationStartingEventArgs, ICoreWebView2ProcessFailedEventArgs,
+    ICoreWebView2WebResourceResponseReceivedEventArgs, ICoreWebView2_2,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
     wait_with_pump, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, ProcessFailedEventHandler,
+    WebResourceResponseReceivedEventHandler,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
@@ -43,6 +46,8 @@ const DISPLAY_WND_CLASS: &str = "SigitaDisplayWebViewWindow";
 pub const WM_DISPLAY_NAV_RESULT: u32 = 0x8000 + 21;
 pub const WM_DISPLAY_PROCESS_FAILED: u32 = 0x8000 + 22;
 pub const WM_DISPLAY_USER_CLOSE: u32 = 0x8000 + 23;
+/// Notifikasi gangguan/pemulihan respons AJAX/API same-origin dari WebView2 (wparam: 0=gagal, 1=pulih).
+pub const WM_DISPLAY_AJAX_STATUS: u32 = 0x8000 + 24;
 
 static DISPLAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -149,6 +154,80 @@ pub fn apply_prevent_sleep(active: bool) {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct AjaxHealthTracker {
+    page_url: String,
+    consecutive_failures: u32,
+    reported_degraded: bool,
+}
+
+impl AjaxHealthTracker {
+    pub fn reset_for_url(&mut self, url: &str) {
+        self.page_url = url.to_string();
+        self.consecutive_failures = 0;
+        self.reported_degraded = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.consecutive_failures = 0;
+        self.reported_degraded = false;
+    }
+
+    /// Memproses respons subresource WebView2 untuk mendeteksi endpoint AJAX/API SIMRS yang
+    /// mengembalikan 500/502/503/504/408/429 walau halaman utama masih 200 OK.
+    /// Mengembalikan `Some(true)` saat pulih, `Some(false)` saat gangguan (>= 2x beruntun), `None` bila tidak berubah.
+    pub fn observe_response(&mut self, request_url: &str, status_code: i32) -> Option<bool> {
+        let ok = classify_ajax_response(&self.page_url, request_url, status_code)?;
+        if ok {
+            self.consecutive_failures = 0;
+            if self.reported_degraded {
+                self.reported_degraded = false;
+                return Some(true);
+            }
+            None
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures >= 2 && !self.reported_degraded {
+                self.reported_degraded = true;
+                return Some(false);
+            }
+            None
+        }
+    }
+}
+
+/// Mengklasifikasikan apakah sebuah respons subresource merupakan request data/API same-origin yang
+/// relevan untuk kesehatan AJAX antrian SIMRS (mengabaikan aset statis seperti gambar/font/audio/CSS).
+pub fn classify_ajax_response(page_url: &str, request_url: &str, status_code: i32) -> Option<bool> {
+    let page = url::Url::parse(page_url).ok()?;
+    let req = url::Url::parse(request_url).ok()?;
+
+    if !page.scheme().eq_ignore_ascii_case(req.scheme())
+        || page.host_str() != req.host_str()
+        || page.port_or_known_default() != req.port_or_known_default()
+    {
+        return None;
+    }
+
+    let path_lower = req.path().to_ascii_lowercase();
+    const STATIC_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".bmp", ".css", ".js", ".mjs",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+        ".map",
+    ];
+    if STATIC_EXTS.iter().any(|ext| path_lower.ends_with(ext)) {
+        return None;
+    }
+
+    if status_code >= 500 || status_code == 408 || status_code == 429 {
+        Some(false)
+    } else if (200..400).contains(&status_code) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub struct DisplayWindow {
     hwnd: HWND,
     host_hwnd: HWND,
@@ -156,6 +235,7 @@ pub struct DisplayWindow {
     webview: Option<ICoreWebView2>,
     current_url: String,
     nav_tracker: Rc<RefCell<NavigationTracker>>,
+    ajax_tracker: Rc<RefCell<AjaxHealthTracker>>,
     pending_nav_events: Rc<RefCell<VecDeque<NavEventInfo>>>,
     is_visible: bool,
     last_target_monitor: Option<MonitorInfo>,
@@ -214,6 +294,7 @@ impl DisplayWindow {
             webview: None,
             current_url: String::new(),
             nav_tracker: Rc::new(RefCell::new(NavigationTracker::default())),
+            ajax_tracker: Rc::new(RefCell::new(AjaxHealthTracker::default())),
             pending_nav_events: Rc::new(RefCell::new(VecDeque::new())),
             is_visible: false,
             last_target_monitor: None,
@@ -249,6 +330,10 @@ impl DisplayWindow {
 
     pub fn active_nav_generation(&self) -> Option<u64> {
         self.nav_tracker.borrow().active_generation()
+    }
+
+    pub fn is_ajax_degraded(&self) -> bool {
+        self.ajax_tracker.borrow().reported_degraded
     }
 
     /// Membuat atau membuat ulang instance WebView2 (berguna saat boot maupun recovery GPU/crash).
@@ -450,6 +535,57 @@ impl DisplayWindow {
             let _ = webview.add_ProcessFailed(&fail_handler, &mut fail_token);
         }
 
+        // Pasang WebResourceResponseReceived (ICoreWebView2_2) untuk mendeteksi error AJAX/API
+        // same-origin (500/502/503/504/408/429) secara real-time walau halaman utama masih 200 OK!
+        if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
+            let ajax_tracker_cb = self.ajax_tracker.clone();
+            let host_hwnd_ajax = self.host_hwnd;
+            let resp_handler = WebResourceResponseReceivedEventHandler::create(Box::new(
+                move |_webview, args: Option<ICoreWebView2WebResourceResponseReceivedEventArgs>| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let (req_url_opt, status_code) = unsafe {
+                        let req_url = args.Request().ok().and_then(|req| {
+                            let mut uri_ptr = PWSTR::null();
+                            if req.Uri(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
+                                let s = uri_ptr.to_string().ok();
+                                CoTaskMemFree(Some(uri_ptr.0 as *const std::ffi::c_void));
+                                s
+                            } else {
+                                None
+                            }
+                        });
+                        let mut code = 0i32;
+                        if let Ok(resp) = args.Response() {
+                            let _ = resp.StatusCode(&mut code);
+                        }
+                        (req_url, code)
+                    };
+
+                    if let Some(req_url) = req_url_opt {
+                        if let Ok(mut tracker) = ajax_tracker_cb.try_borrow_mut() {
+                            if let Some(is_healthy) = tracker.observe_response(&req_url, status_code) {
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(host_hwnd_ajax),
+                                        WM_DISPLAY_AJAX_STATUS,
+                                        WPARAM(if is_healthy { 1 } else { 0 }),
+                                        LPARAM(status_code as isize),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            ));
+            let mut resp_token = 0i64;
+            unsafe {
+                let _ = webview2.add_WebResourceResponseReceived(&resp_handler, &mut resp_token);
+            }
+        }
+
         // Simpan raw pointer controller di GWLP_USERDATA agar WM_SIZE bisa langsung resize WebView2
         let raw_ctrl = controller.as_raw();
         unsafe {
@@ -598,6 +734,7 @@ impl DisplayWindow {
     pub fn hide(&mut self) {
         // Batalkan generasi navigasi in-flight agar callback WebView2 lama tidak menimpa status setelah hide!
         self.nav_tracker.borrow_mut().cancel_active();
+        self.ajax_tracker.borrow_mut().clear();
         self.pending_nav_events.borrow_mut().clear();
 
         if let Some(ref webview) = self.webview {
@@ -625,6 +762,7 @@ impl DisplayWindow {
             return Err(anyhow!("WebView2 belum siap"));
         };
         self.nav_tracker.borrow_mut().begin_navigation();
+        self.ajax_tracker.borrow_mut().reset_for_url(url);
         self.pending_nav_events.borrow_mut().clear();
 
         self.current_url = url.to_string();
@@ -643,6 +781,7 @@ impl DisplayWindow {
             return;
         };
         self.nav_tracker.borrow_mut().begin_status_page();
+        self.ajax_tracker.borrow_mut().clear();
         let safe_url = html_escape(url);
         let reason = describe_web_error(err_code);
         let html = format!(
@@ -734,6 +873,7 @@ impl DisplayWindow {
     /// memastikan window ditampilkan di monitor target lalu menavigasi tepat 1 kali.
     pub fn recreate_after_crash(&mut self) -> Result<()> {
         self.nav_tracker.borrow_mut().reset();
+        self.ajax_tracker.borrow_mut().clear();
         self.pending_nav_events.borrow_mut().clear();
         if let Some(ctrl) = self.controller.take() {
             unsafe {
@@ -932,5 +1072,41 @@ mod tests {
         let completed = tracker.on_navigation_completed(101).unwrap();
         assert_eq!(completed.generation, 1);
         assert_ne!(Some(completed.generation), tracker.active_generation());
+    }
+
+    #[test]
+    fn ajax_tracker_detects_same_origin_api_502_504_and_recovers_on_200() {
+        let mut tracker = AjaxHealthTracker::default();
+        tracker.reset_for_url("http://192.168.1.10:8080/display/antrian");
+
+        // Aset statis & domain pihak ketiga diabaikan
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/assets/logo.png", 502),
+            None
+        );
+        assert_eq!(
+            tracker.observe_response("https://fonts.example.com/api", 502),
+            None
+        );
+
+        // 1x blip belum memicu alert; 2x gagal beruntun langsung melapor degraded (Some(false))
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 502),
+            None
+        );
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/panggilan", 504),
+            Some(false)
+        );
+        // Tetap degraded -> tidak spam
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 500),
+            None
+        );
+        // Begitu API kembali 200 OK -> langsung pulih (Some(true))!
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 200),
+            Some(true)
+        );
     }
 }

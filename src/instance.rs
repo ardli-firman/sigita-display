@@ -85,7 +85,11 @@ pub enum IpcCommand {
     ApplyConfig,
     ReloadDisplay,
     ToggleDisplayVisible,
-    SetPreviewPrimary { enabled: bool },
+    SetPreviewPrimary {
+        enabled: bool,
+        #[serde(default)]
+        expected_emergency_gen: Option<u64>,
+    },
     IdentifyMonitors,
     Quit,
 }
@@ -140,7 +144,20 @@ pub fn send_command(cmd: &IpcCommand) -> Result<IpcResponse> {
     read_res.map_err(|e| anyhow!("Gagal membaca respons IPC: {e}"))?;
     let resp: IpcResponse = serde_json::from_slice(&buf[..read_bytes as usize])
         .context("Respons IPC tidak valid")?;
+    unwrap_ipc_response(resp)
+}
+
+fn unwrap_ipc_response(resp: IpcResponse) -> Result<IpcResponse> {
+    if let IpcResponse::Error { message } = resp {
+        return Err(anyhow!(message));
+    }
     Ok(resp)
+}
+
+fn wait_ipc_reply(resp_rx: &std::sync::mpsc::Receiver<IpcResponse>, timeout: std::time::Duration) -> IpcResponse {
+    resp_rx.recv_timeout(timeout).unwrap_or_else(|_| IpcResponse::Error {
+        message: "Host terlalu lama merespons perintah IPC (timeout 4 dtk)".to_string(),
+    })
 }
 
 /// Menjalankan server Named Pipe di background thread pada Host daemon.
@@ -194,9 +211,7 @@ pub fn start_ipc_server<F>(
                                 let (resp_tx, resp_rx) = std::sync::mpsc::channel();
                                 if tx.send((cmd, resp_tx)).is_ok() {
                                     wake_host();
-                                    resp_rx
-                                        .recv_timeout(std::time::Duration::from_secs(4))
-                                        .unwrap_or(IpcResponse::Ok)
+                                    wait_ipc_reply(&resp_rx, std::time::Duration::from_secs(4))
                                 } else {
                                     IpcResponse::Error {
                                         message: "Host sedang berhenti".to_string(),
@@ -231,4 +246,18 @@ pub fn start_ipc_server<F>(
             }
         })
         .expect("Gagal menjalankan IPC thread");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_timeout_returns_error_not_ok_and_unwrap_propagates_err() {
+        let (_tx, rx) = std::sync::mpsc::channel::<IpcResponse>();
+        let timed_out = wait_ipc_reply(&rx, std::time::Duration::from_millis(10));
+        assert!(matches!(timed_out, IpcResponse::Error { .. }));
+        assert!(unwrap_ipc_response(timed_out).is_err());
+        assert!(unwrap_ipc_response(IpcResponse::Ok).is_ok());
+    }
 }

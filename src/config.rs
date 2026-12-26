@@ -36,6 +36,12 @@ pub struct AppConfig {
     pub prevent_sleep: bool,
     pub retry_interval_secs: u32,
     pub display_enabled: bool,
+    /// Opsional: endpoint data/API SIMRS yang ikut dipantau agar error AJAX 500/502/504 terdeteksi
+    /// walau halaman utama masih mengembalikan 200 OK.
+    pub health_check_url: Option<String>,
+    /// Default false (wajib validasi sertifikat HTTPS sesuai browser/Windows store).
+    /// Hanya aktifkan secara sadar bila server SIMRS lokal memakai self-signed SSL tanpa CA terpercaya.
+    pub allow_insecure_https_health_check: bool,
     /// Disinkronkan dengan Legacy Engine agar path browser kustom tidak hilang saat config disimpan dari Modern.
     pub browser_path: Option<String>,
     /// Menjaga field tambahan masa depan tetap utuh lintas versi/engine.
@@ -56,6 +62,8 @@ impl Default for AppConfig {
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
+            health_check_url: None,
+            allow_insecure_https_health_check: false,
             browser_path: None,
             extra: BTreeMap::new(),
         }
@@ -124,6 +132,14 @@ pub fn normalize_and_validate_url(raw: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+/// Normalisasi URL opsional (kosong = `Ok(None)`, selain itu divalidasi sama ketat seperti `queue_url`).
+pub fn normalize_optional_url(raw: &str) -> Result<Option<String>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    normalize_and_validate_url(raw).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayStateKind {
@@ -154,6 +170,8 @@ pub struct RuntimeStatus {
     pub display_enabled: bool,
     pub monitor_count: usize,
     pub emergency_hotkey: Option<String>,
+    /// Counter generasi setiap kali Pintasan Darurat aktif (mencegah konfirmasi Preview basi menimpa).
+    pub emergency_hide_gen: u64,
     pub last_error: Option<String>,
     pub updated_at: String,
 }
@@ -169,6 +187,7 @@ impl Default for RuntimeStatus {
             display_enabled: true,
             monitor_count: 1,
             emergency_hotkey: None,
+            emergency_hide_gen: 0,
             last_error: None,
             updated_at: String::new(),
         }
@@ -231,5 +250,12 @@ mod tests {
         assert!(cfg.auto_start);
         assert!(cfg.prevent_sleep);
         assert!(cfg.display_enabled);
+        assert!(cfg.health_check_url.is_none());
+        assert!(!cfg.allow_insecure_https_health_check);
+        assert_eq!(normalize_optional_url("   ").unwrap(), None);
+        assert_eq!(
+            normalize_optional_url("192.168.1.10/api/antrian").unwrap().as_deref(),
+            Some("http://192.168.1.10/api/antrian")
+        );
     }
 }

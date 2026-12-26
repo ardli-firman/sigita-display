@@ -90,6 +90,10 @@ pub struct AppConfig {
     pub prevent_sleep: bool,
     pub retry_interval_secs: u32,
     pub display_enabled: bool,
+    /// Opsional: endpoint data/API SIMRS untuk mendeteksi kegagalan AJAX/API walau halaman utama 200 OK.
+    pub health_check_url: Option<String>,
+    /// Default false (validasi sertifikat HTTPS ketat sesuai trust store Windows).
+    pub allow_insecure_https_health_check: bool,
     /// Opsional: path kustom ke chrome.exe / msedge.exe / chromium.exe (kosong = deteksi otomatis).
     pub browser_path: Option<String>,
     /// Menjaga field tambahan masa depan tetap utuh lintas engine.
@@ -110,6 +114,8 @@ impl Default for AppConfig {
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
+            health_check_url: None,
+            allow_insecure_https_health_check: false,
             browser_path: None,
             extra: BTreeMap::new(),
         }
@@ -182,6 +188,13 @@ pub fn normalize_and_validate_url(raw: &str) -> Result<String, String> {
     }
 
     Ok(format!("{scheme_lower}://{rest}"))
+}
+
+pub fn normalize_optional_url(raw: &str) -> Result<Option<String>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    normalize_and_validate_url(raw).map(Some)
 }
 
 /// Mengekstrak (host, port) dari URL tervalidasi untuk probe konektivitas TCP LAN.

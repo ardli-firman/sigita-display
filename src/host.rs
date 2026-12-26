@@ -27,11 +27,11 @@ use crate::alert_wnd::{
 };
 use crate::autostart;
 use crate::config::{
-    normalize_and_validate_url, AppConfig, DisplayStateKind, RuntimeStatus,
+    normalize_and_validate_url, normalize_optional_url, AppConfig, DisplayStateKind, RuntimeStatus,
 };
 use crate::display::{
-    apply_prevent_sleep, describe_web_error, DisplayWindow, WM_DISPLAY_NAV_RESULT,
-    WM_DISPLAY_PROCESS_FAILED, WM_DISPLAY_USER_CLOSE,
+    apply_prevent_sleep, describe_web_error, DisplayWindow, WM_DISPLAY_AJAX_STATUS,
+    WM_DISPLAY_NAV_RESULT, WM_DISPLAY_PROCESS_FAILED, WM_DISPLAY_USER_CLOSE,
 };
 use crate::health::{HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
 use crate::instance::{self, IpcCommand, IpcResponse};
@@ -91,6 +91,25 @@ pub fn should_accept_nav_result(
     display_visible && has_active_monitor && active_generation == Some(event_generation)
 }
 
+/// Memastikan tombol "Muat Ulang" saat tampilan TV aktif tetapi server sedang terganggu
+/// melakukan health probe terlebih dahulu (tidak langsung menghapus halaman antrian terakhir di TV).
+pub fn should_probe_before_reload(
+    state: DisplayStateKind,
+    display_visible: bool,
+    server_degraded: bool,
+) -> bool {
+    state == DisplayStateKind::Active && display_visible && server_degraded
+}
+
+/// Menolak permintaan Preview yang tertunda dari dialog konfirmasi lama apabila Pintasan Darurat
+/// (`Ctrl+Alt+Shift+S` / `H`) baru saja diaktifkan sejak dialog dibuka.
+pub fn is_preview_request_stale(
+    expected_emergency_gen: Option<u64>,
+    current_emergency_gen: u64,
+) -> bool {
+    matches!(expected_emergency_gen, Some(exp) if exp != current_emergency_gen)
+}
+
 /// Menghitung jeda backoff bertahap untuk recovery WebView2 setelah crash (maksimal 60 detik).
 pub fn compute_recovery_backoff_secs(base_secs: u32, attempt: u32) -> u32 {
     let base = base_secs.clamp(2, 30);
@@ -120,8 +139,11 @@ struct HostState {
     shutting_down: bool,
     ready_ack_sent: bool,
     emergency_hotkey: Option<String>,
+    emergency_hide_gen: u64,
     connecting_since: Option<Instant>,
     server_degraded_reason: Option<String>,
+    ajax_degraded_reason: Option<String>,
+    pending_safe_reload: bool,
     webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
@@ -301,6 +323,7 @@ impl HostState {
         self.status.display_enabled = self.config.display_enabled;
         self.status.monitor_count = self.monitors.len();
         self.status.emergency_hotkey = self.emergency_hotkey.clone();
+        self.status.emergency_hide_gen = self.emergency_hide_gen;
         self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
         self.status.save_snapshot();
         self.tray.update_status(state, &status_text);
@@ -320,20 +343,44 @@ impl HostState {
             }
         }
 
-        // Kelola background health monitor: hanya aktif memantau server saat tampilan web sudah Active
+        // Kelola background health monitor: memantau URL utama + opsional `health_check_url` saat Active
         // (supaya saat SIMRS 500/502/504 atau AJAX gagal, web TV TETAP TAMPIL sambil layar utama diberi alert!)
         if state == DisplayStateKind::Active {
+            let mut targets = Vec::new();
             if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
-                let probe_interval = self.config.retry_interval_secs.max(10);
-                self.health.set_target(Some(url), probe_interval);
+                targets.push(url);
+            }
+            if let Some(raw_hc) = self.config.health_check_url.as_deref() {
+                if let Ok(Some(hc_url)) = normalize_optional_url(raw_hc) {
+                    if !targets.contains(&hc_url) {
+                        targets.push(hc_url);
+                    }
+                }
+            }
+            let probe_interval = self.config.retry_interval_secs.max(10);
+            self.health.set_targets(
+                targets,
+                probe_interval,
+                self.config.allow_insecure_https_health_check,
+            );
+            // Sinkronkan status gangguan AJAX bila sebelumnya sudah terjadi saat PreviewPrimary
+            if self.display.is_ajax_degraded() && self.ajax_degraded_reason.is_none() {
+                self.ajax_degraded_reason =
+                    Some("Endpoint data antrian mengembalikan error HTTP".to_string());
             }
         } else {
             self.server_degraded_reason = None;
-            self.health.set_target(None, 10);
+            self.ajax_degraded_reason = None;
+            self.pending_safe_reload = false;
+            self.health.set_targets(Vec::new(), 10, false);
         }
 
         self.sync_primary_alert();
         self.try_emit_ready_ack();
+    }
+
+    fn is_server_degraded(&self) -> bool {
+        self.server_degraded_reason.is_some() || self.ajax_degraded_reason.is_some()
     }
 
     fn sync_primary_alert(&mut self) {
@@ -347,46 +394,105 @@ impl HostState {
             self.preview_on_primary,
             self.startup_ready,
             elapsed,
-            self.server_degraded_reason.is_some(),
+            self.is_server_degraded(),
         );
         self.alert.update(spec);
     }
 
+    fn handle_ajax_status(&mut self, is_healthy: bool, status_code: i32) {
+        if self.shutting_down || self.status.state != DisplayStateKind::Active {
+            return;
+        }
+        if is_healthy {
+            if self.ajax_degraded_reason.is_some() {
+                tracing::info!(
+                    "Respons data AJAX/API antrian kembali normal; membersihkan status gangguan AJAX."
+                );
+                self.ajax_degraded_reason = None;
+                self.sync_primary_alert();
+            }
+        } else {
+            let reason = format!("Endpoint data antrian mengembalikan error HTTP {status_code}");
+            tracing::warn!(
+                "WebView2 mendeteksi gangguan AJAX/API SIMRS saat tampilan Active: {reason}. Web antrian di TV tetap dipertahankan; alert persisten ditampilkan di layar utama."
+            );
+            self.ajax_degraded_reason = Some(reason);
+            self.sync_primary_alert();
+        }
+    }
+
     fn handle_health_update(&mut self) {
         if self.shutting_down || self.status.state != DisplayStateKind::Active {
+            self.pending_safe_reload = false;
             return;
         }
         match self.health.current_result() {
             HealthResult::Unhealthy(reason) => {
-                tracing::warn!(
-                    "Background health check mendeteksi gangguan server SIMRS saat tampilan Active: {reason}. Web antrian tetap dipertahankan di layar kedua; alert persisten ditampilkan di layar utama."
-                );
+                if self.pending_safe_reload {
+                    self.pending_safe_reload = false;
+                    tracing::warn!(
+                        "Probe Muat Ulang mendapati server masih terganggu ({reason}); tampilan antrian terakhir di TV tetap dipertahankan!"
+                    );
+                } else {
+                    tracing::warn!(
+                        "Background health check mendeteksi gangguan server SIMRS saat tampilan Active: {reason}. Web antrian tetap dipertahankan di layar kedua; alert persisten ditampilkan di layar utama."
+                    );
+                }
                 self.server_degraded_reason = Some(reason);
+                self.sync_primary_alert();
             }
             HealthResult::Healthy | HealthResult::Idle => {
-                if self.server_degraded_reason.is_some() {
+                let do_reload = self.pending_safe_reload;
+                self.pending_safe_reload = false;
+                if self.server_degraded_reason.is_some() || do_reload {
                     tracing::info!(
-                        "Server SIMRS kembali sehat (200 OK); menyembunyikan alert persisten layar utama."
+                        "Server SIMRS terkonfirmasi sehat (200 OK){}.",
+                        if do_reload { "; memuat ulang halaman antrian sekarang" } else { "; menyembunyikan alert layar utama" }
                     );
                 }
                 self.server_degraded_reason = None;
+                if do_reload {
+                    self.ajax_degraded_reason = None;
+                    self.sync_display_and_status(true);
+                } else {
+                    self.sync_primary_alert();
+                }
             }
         }
-        self.sync_primary_alert();
     }
 
     fn trigger_manual_reload(&mut self) {
-        self.server_degraded_reason = None;
         self.webview_recovery_attempts = 0;
+        if !self.display.has_webview() {
+            self.is_reconnecting = false;
+            self.cancel_reconnect_timer();
+            self.attempt_webview_recovery();
+            return;
+        }
+
+        // Bila TV sedang menampilkan halaman antrian terakhir saat server terganggu (500/502/504 atau AJAX gagal),
+        // cek kesehatan server dulu di background sebelum navigasi agar tampilan TV tidak hilang bila server masih down!
+        if should_probe_before_reload(
+            self.status.state,
+            self.display.is_visible(),
+            self.is_server_degraded(),
+        ) {
+            tracing::info!(
+                "Tombol Muat Ulang ditekan saat server terganggu: mengecek kesehatan server dulu sebelum reload agar tampilan terakhir di TV tetap aman."
+            );
+            self.pending_safe_reload = true;
+            self.health.request_immediate_probe();
+            return;
+        }
+
+        self.server_degraded_reason = None;
+        self.ajax_degraded_reason = None;
+        self.pending_safe_reload = false;
         self.is_reconnecting = false;
         self.cancel_reconnect_timer();
-        if !self.display.has_webview() {
-            self.attempt_webview_recovery();
-        } else {
-            // Gunakan sync_display_and_status(true) agar state kembali ke Connecting,
-            // TIMER_SLOW_LOAD_CHECK aktif, dan alert persisten tersinkronisasi bersih.
-            self.sync_display_and_status(true);
-        }
+        // Gunakan sync_display_and_status(true) agar state kembali ke Connecting,
+        // TIMER_SLOW_LOAD_CHECK aktif, dan alert persisten tersinkronisasi bersih.
+        self.sync_display_and_status(true);
     }
 
     fn handle_alert_primary_action(&mut self, code: usize) {
@@ -710,7 +816,8 @@ impl HostState {
             "Pintasan darurat ({hk_label}) ditekan! Menyembunyikan layar antrian & membuka Pengaturan..."
         );
 
-        // 1. Sembunyikan layar dulu sebelum disk I/O
+        // 1. Naikkan generasi emergency hide & sembunyikan layar dulu sebelum disk I/O
+        self.emergency_hide_gen = self.emergency_hide_gen.wrapping_add(1);
         apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
         self.sync_display_and_status(false);
 
@@ -826,7 +933,24 @@ impl HostState {
                     self.sync_display_and_status(false);
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
-                IpcCommand::SetPreviewPrimary { enabled } => {
+                IpcCommand::SetPreviewPrimary {
+                    enabled,
+                    expected_emergency_gen,
+                } => {
+                    if enabled
+                        && is_preview_request_stale(expected_emergency_gen, self.emergency_hide_gen)
+                    {
+                        tracing::warn!(
+                            "Menolak permintaan Preview basi (expected_gen={:?}, current_gen={}) karena Pintasan Darurat baru aktif.",
+                            expected_emergency_gen,
+                            self.emergency_hide_gen
+                        );
+                        let _ = resp_tx.send(IpcResponse::Error {
+                            message: "Permintaan Preview dibatalkan karena Pintasan Darurat baru saja digunakan."
+                                .to_string(),
+                        });
+                        continue;
+                    }
                     tracing::info!(
                         "IPC SetPreviewPrimary: enabled={}, always_on_top={}, url='{}'",
                         enabled,
@@ -1015,8 +1139,11 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         shutting_down: false,
         ready_ack_sent: false,
         emergency_hotkey: registered_hotkey,
+        emergency_hide_gen: 0,
         connecting_since: None,
         server_degraded_reason: None,
+        ajax_degraded_reason: None,
+        pending_safe_reload: false,
         webview_recovery_attempts: 0,
         tray,
         display,
@@ -1161,6 +1288,10 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_DISPLAY_USER_CLOSE => {
                 state.handle_display_user_close();
+                LRESULT(0)
+            }
+            WM_DISPLAY_AJAX_STATUS => {
+                state.handle_ajax_status(wparam.0 != 0, lparam.0 as i32);
                 LRESULT(0)
             }
             WM_APP_HEALTH_UPDATE => {
@@ -1334,5 +1465,20 @@ mod tests {
         // Layar kedua normal (bukan preview) -> tetap ikuti pilihan user
         assert!(effective_always_on_top(true, false, false));
         assert!(!effective_always_on_top(false, false, true));
+    }
+
+    #[test]
+    fn manual_reload_probes_first_only_when_active_and_server_degraded() {
+        assert!(should_probe_before_reload(DisplayStateKind::Active, true, true));
+        assert!(!should_probe_before_reload(DisplayStateKind::Active, true, false));
+        assert!(!should_probe_before_reload(DisplayStateKind::Reconnecting, true, true));
+        assert!(!should_probe_before_reload(DisplayStateKind::Active, false, true));
+    }
+
+    #[test]
+    fn stale_preview_request_after_emergency_hide_is_rejected() {
+        assert!(is_preview_request_stale(Some(0), 1));
+        assert!(!is_preview_request_stale(Some(1), 1));
+        assert!(!is_preview_request_stale(None, 1));
     }
 }

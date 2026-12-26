@@ -5,7 +5,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -16,6 +16,11 @@ use crate::config::parse_host_port;
 
 pub const WM_APP_HEALTH_UPDATE: u32 = 0x8000 + 60;
 
+/// Total batas waktu seluruh probe (multi-IP connect + HTTP read) dikunci ketat <= 8 detik
+/// agar tidak pernah melampaui jendela ACK updater (15 dtk) walau ada beberapa IP gagal.
+const TOTAL_PROBE_BUDGET_MS: u64 = 8000;
+const PER_ADDR_CONNECT_CAP_MS: u64 = 2500;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthResult {
     /// Pemeriksaan awal sedang berjalan di background thread (tidak memblokir UI thread!).
@@ -25,8 +30,9 @@ pub enum HealthResult {
 }
 
 struct SharedHealthState {
-    target_url: Option<String>,
+    target_urls: Vec<String>,
     interval_secs: u32,
+    allow_insecure_https: bool,
     stop: bool,
     generation: u64,
     last_result: HealthResult,
@@ -36,7 +42,8 @@ struct SharedHealthState {
 /// 100% Non-Blocking Background Health Monitor untuk Legacy Engine.
 /// - ZERO network I/O di Win32 UI thread (tray & settings selalu responsif walau LAN/DNS bermasalah!).
 /// - Menggunakan Condvar agar perubahan target / reload langsung memicu probe instan.
-/// - Memvalidasi status HTTP (< 400) untuk `http://` maupun `https://` (via dynamic WinHTTP).
+/// - Memvalidasi status HTTP (< 400) untuk `http://` maupun `https://` (via dynamic WinHTTP) pada
+///   URL halaman utama DAN opsional `health_check_url` (endpoint API/data SIMRS).
 pub struct HealthMonitor {
     shared: Arc<(Mutex<SharedHealthState>, Condvar)>,
 }
@@ -45,8 +52,9 @@ impl HealthMonitor {
     pub fn start(host_hwnd: HWND) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedHealthState {
-                target_url: None,
+                target_urls: Vec::new(),
                 interval_secs: 5,
+                allow_insecure_https: false,
                 stop: false,
                 generation: 0,
                 last_result: HealthResult::Checking,
@@ -61,14 +69,15 @@ impl HealthMonitor {
             .spawn(move || {
                 let (ref lock, ref cvar) = *worker_shared;
                 loop {
-                    let (url_opt, interval_secs, gen_before, should_stop) = {
+                    let (urls, interval_secs, allow_insecure, gen_before, should_stop) = {
                         let mut st = lock.lock().unwrap();
-                        while st.target_url.is_none() && !st.stop {
+                        while st.target_urls.is_empty() && !st.stop {
                             st = cvar.wait(st).unwrap();
                         }
                         (
-                            st.target_url.clone(),
+                            st.target_urls.clone(),
                             st.interval_secs.clamp(2, 60),
+                            st.allow_insecure_https,
                             st.generation,
                             st.stop,
                         )
@@ -78,8 +87,8 @@ impl HealthMonitor {
                         break;
                     }
 
-                    if let Some(url) = url_opt {
-                        let probe_res = check_url_health(&url);
+                    if !urls.is_empty() {
+                        let probe_res = check_targets_health(&urls, allow_insecure);
                         let notify = {
                             let mut st = lock.lock().unwrap();
                             if st.stop || st.generation != gen_before {
@@ -134,13 +143,22 @@ impl HealthMonitor {
         Self { shared }
     }
 
-    pub fn set_target(&self, url: Option<String>, interval_secs: u32, force_recheck: bool) {
+    pub fn set_targets(
+        &self,
+        urls: Vec<String>,
+        interval_secs: u32,
+        allow_insecure_https: bool,
+        force_recheck: bool,
+    ) {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
-        let changed = st.target_url != url || force_recheck;
+        let changed = st.target_urls != urls
+            || st.allow_insecure_https != allow_insecure_https
+            || force_recheck;
         st.interval_secs = interval_secs.clamp(2, 60);
         if changed {
-            st.target_url = url;
+            st.target_urls = urls;
+            st.allow_insecure_https = allow_insecure_https;
             st.consecutive_failures = 0;
             st.last_result = HealthResult::Checking;
             st.generation = st.generation.wrapping_add(1);
@@ -166,12 +184,41 @@ impl Drop for HealthMonitor {
     }
 }
 
-/// Mengecek kesehatan server antrian lokal (dijalankan HANYA dari background thread!):
-/// - `http://`: TCP connect + HTTP `GET` + validasi status HTTP `< 400` (404/500/503/respons rusak = Unhealthy).
-/// - `https://`: validasi status HTTP `< 400` via dynamic `winhttp.dll` (fallback TCP bila WinHTTP tak tersedia).
+pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
+    let total_deadline = Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS);
+    for url in urls {
+        let res = check_url_health_inner(url, allow_insecure_https, total_deadline);
+        if matches!(res, HealthResult::Unhealthy(_)) {
+            return res;
+        }
+    }
+    HealthResult::Healthy
+}
+
+#[cfg(test)]
 pub fn check_url_health(valid_url: &str) -> HealthResult {
+    check_url_health_inner(
+        valid_url,
+        false,
+        Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS),
+    )
+}
+
+/// Mengecek kesehatan server antrian lokal (dijalankan HANYA dari background thread!):
+/// - Seluruh rangkaian connect multi-IP + HTTP read dibatasi oleh `deadline` (<= 8 dtk).
+/// - `http://`: TCP connect + HTTP `GET` + validasi status HTTP `< 400`.
+/// - `https://`: validasi status HTTP `< 400` + validasi sertifikat ketat (default) via dynamic `winhttp.dll`.
+fn check_url_health_inner(
+    valid_url: &str,
+    allow_insecure_https: bool,
+    deadline: Instant,
+) -> HealthResult {
+    if Instant::now() >= deadline {
+        return HealthResult::Unhealthy("Waktu respons server habis (Timeout)".to_string());
+    }
+
     if valid_url.starts_with("https://") {
-        if let Some(res) = check_https_via_winhttp(valid_url) {
+        if let Some(res) = check_https_via_winhttp(valid_url, allow_insecure_https, deadline) {
             return res;
         }
     }
@@ -186,7 +233,14 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
 
     let mut stream_opt = None;
     for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(4000)) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return HealthResult::Unhealthy(format!(
+                "Waktu koneksi ke {host}:{port} habis (Timeout)"
+            ));
+        }
+        let step = rem.min(Duration::from_millis(PER_ADDR_CONNECT_CAP_MS));
+        if let Ok(s) = TcpStream::connect_timeout(&addr, step) {
             stream_opt = Some(s);
             break;
         }
@@ -202,8 +256,11 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
         return HealthResult::Healthy;
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(8000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(4000)));
+    let rem_write = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_millis(PER_ADDR_CONNECT_CAP_MS))
+        .max(Duration::from_millis(100));
+    let _ = stream.set_write_timeout(Some(rem_write));
 
     let path = extract_http_path(valid_url);
     let host_header = if port == 80 {
@@ -223,17 +280,16 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
 
     let mut collected = Vec::with_capacity(256);
     let mut chunk = [0u8; 256];
-    let deadline = std::time::Instant::now() + Duration::from_millis(8000);
 
     loop {
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             if collected.is_empty() {
                 return HealthResult::Unhealthy("Waktu respons server habis (Timeout)".to_string());
             }
             break;
         }
         let rem = deadline
-            .saturating_duration_since(std::time::Instant::now())
+            .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(50));
         let _ = stream.set_read_timeout(Some(rem));
 
@@ -290,7 +346,18 @@ pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
 }
 
 /// Probe HTTPS status code menggunakan `winhttp.dll` yang dimuat dinamis (nol static import Win7).
-fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
+/// Validasi sertifikat HTTPS AKTIF secara default (selaras dengan browser/Windows trust store).
+fn check_https_via_winhttp(
+    valid_url: &str,
+    allow_insecure_https: bool,
+    deadline: Instant,
+) -> Option<HealthResult> {
+    let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+    if rem_ms <= 0 {
+        return Some(HealthResult::Unhealthy(
+            "Waktu respons server habis (Timeout)".to_string(),
+        ));
+    }
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
@@ -391,8 +458,10 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
                 size_of::<u32>() as u32,
             );
         }
-        // Timeout toleran 8 detik agar SIMRS yang agak delay (3–6 dtk) tidak salah dianggap mati
-        let _ = set_timeouts(session, 4000, 4000, 4000, 8000);
+        // Batas waktu terukur mengikuti sisa budget total agar selalu selesai jauh di bawah 15 dtk ACK updater
+        let step_ms = rem_ms.min(2500).max(200);
+        let recv_ms = rem_ms.min(5000).max(200);
+        let _ = set_timeouts(session, step_ms, step_ms, step_ms, recv_ms);
 
         let host_w = to_wide_null(&host);
         let conn = connect(session, host_w.as_ptr(), port, 0);
@@ -420,14 +489,15 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
             return None;
         }
 
-        // Banyak server SIMRS lokal memakai self-signed SSL; abaikan error sertifikat saat health probe
-        let sec_flags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
-        let _ = set_option(
-            req,
-            WINHTTP_OPTION_SECURITY_FLAGS,
-            &sec_flags as *const u32 as *const c_void,
-            size_of::<u32>() as u32,
-        );
+        if allow_insecure_https {
+            let sec_flags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
+            let _ = set_option(
+                req,
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                &sec_flags as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
 
         let result = if send_req(req, null(), 0, null_mut(), 0, 0, 0) != 0
             && recv_resp(req, null_mut()) != 0
@@ -461,7 +531,7 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
             }
         } else {
             Some(HealthResult::Unhealthy(format!(
-                "Server HTTPS {host}:{port} tidak merespons"
+                "Server HTTPS {host}:{port} tidak merespons atau sertifikat tidak valid"
             )))
         };
 
@@ -577,7 +647,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/antrian");
         let monitor = HealthMonitor::start(0);
-        monitor.set_target(Some(url.clone()), 5, false);
+        monitor.set_targets(vec![url.clone()], 5, false, false);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
@@ -588,12 +658,48 @@ mod tests {
         }
         assert_eq!(monitor.current_result(), HealthResult::Healthy);
 
-        // Memanggil set_target ulang dengan force_recheck=false (seperti saat WM_APP_HEALTH_UPDATE)
+        // Memanggil set_targets ulang dengan force_recheck=false (seperti saat WM_APP_HEALTH_UPDATE)
         // WAJIB mempertahankan status Healthy dan TIDAK kembali ke Checking!
-        monitor.set_target(Some(url), 5, false);
+        monitor.set_targets(vec![url], 5, false, false);
         assert_eq!(monitor.current_result(), HealthResult::Healthy);
 
         monitor.stop();
         let _ = server.join();
+    }
+
+    #[test]
+    fn multi_target_health_detects_api_502_while_main_page_is_200() {
+        use std::net::TcpListener;
+
+        let ok_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_p = ok_l.local_addr().unwrap().port();
+        let bad_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_p = bad_l.local_addr().unwrap().port();
+
+        let h1 = thread::spawn(move || {
+            if let Ok((mut s, _)) = ok_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+        let h2 = thread::spawn(move || {
+            if let Ok((mut s, _)) = bad_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 3\r\n\r\nERR");
+            }
+        });
+
+        let res = check_targets_health(
+            &[
+                format!("http://127.0.0.1:{ok_p}/display"),
+                format!("http://127.0.0.1:{bad_p}/api/panggilan"),
+            ],
+            false,
+        );
+        let _ = h1.join();
+        let _ = h2.join();
+        assert!(matches!(res, HealthResult::Unhealthy(_)));
     }
 }

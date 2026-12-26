@@ -35,8 +35,8 @@ use crate::alert_wnd::{
 use crate::autostart::{to_wide_null, SingleInstanceGuard};
 use crate::browser::{apply_prevent_sleep, detect_browser, BrowserDisplay};
 use crate::config::{
-    normalize_and_validate_url, AppConfig, DisplayStateKind, HOST_WND_CLASS, WM_APP_OPEN_SETTINGS,
-    WM_APP_QUIT,
+    normalize_and_validate_url, normalize_optional_url, AppConfig, DisplayStateKind,
+    HOST_WND_CLASS, WM_APP_OPEN_SETTINGS, WM_APP_QUIT,
 };
 use crate::health::{HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
@@ -57,6 +57,10 @@ const TIMER_WATCHDOG: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
 const TIMER_SLOW_LOAD_CHECK: usize = 6;
+
+/// Batas waktu tunggu probe jaringan awal sebelum beralih ke state `Reconnecting`,
+/// agar readiness ACK untuk updater (< 15 dtk) tidak pernah gagal hanya karena server LAN lambat.
+const INITIAL_HEALTH_CHECK_TIMEOUT_SECS: u64 = 9;
 
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
 const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
@@ -248,7 +252,8 @@ impl LegacyHost {
         self.last_topology_sig = topology_signature(&self.monitors);
 
         if !self.startup_ready {
-            self.health.set_target(None, self.config.retry_interval_secs, false);
+            self.health
+                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
             self.set_status(
                 DisplayStateKind::Connecting,
                 format!("Menunggu startup ({} dtk)...", self.config.startup_delay_secs),
@@ -259,7 +264,8 @@ impl LegacyHost {
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect();
             self.pending_browser_restart = false;
-            self.health.set_target(None, self.config.retry_interval_secs, false);
+            self.health
+                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -272,7 +278,8 @@ impl LegacyHost {
             Err(_) => {
                 self.cancel_reconnect();
                 self.pending_browser_restart = false;
-                self.health.set_target(None, self.config.retry_interval_secs, false);
+                self.health
+                    .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
                 self.browser.stop();
                 self.backdrop.hide();
                 apply_prevent_sleep(false);
@@ -287,7 +294,8 @@ impl LegacyHost {
         else {
             self.cancel_reconnect();
             self.pending_browser_restart = false;
-            self.health.set_target(None, self.config.retry_interval_secs, false);
+            self.health
+                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -306,7 +314,8 @@ impl LegacyHost {
 
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
             self.pending_browser_restart = false;
-            self.health.set_target(None, self.config.retry_interval_secs, false);
+            self.health
+                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
             self.browser.stop();
             self.backdrop.show(
                 &monitor,
@@ -323,10 +332,19 @@ impl LegacyHost {
         };
 
         apply_prevent_sleep(self.config.prevent_sleep);
+        let mut health_targets = vec![valid_url.clone()];
+        if let Some(raw_hc) = self.config.health_check_url.as_deref() {
+            if let Ok(Some(hc_url)) = normalize_optional_url(raw_hc) {
+                if !health_targets.contains(&hc_url) {
+                    health_targets.push(hc_url);
+                }
+            }
+        }
         // 100% NON-BLOCKING: hanya reset ke `Checking` bila URL berubah atau diminta eksplisit (`force_recheck_health`).
-        self.health.set_target(
-            Some(valid_url.clone()),
+        self.health.set_targets(
+            health_targets,
             self.config.retry_interval_secs,
+            self.config.allow_insecure_https_health_check,
             force_recheck_health,
         );
 
@@ -1025,7 +1043,34 @@ unsafe extern "system" fn host_wnd_proc(
                         host.try_emit_ready_ack();
                     }
                     TIMER_SLOW_LOAD_CHECK => {
-                        host.sync_primary_alert();
+                        // Batas waktu keseluruhan pemeriksaan awal (<= 9 dtk): bila probe awal masih
+                        // tertahan di `Checking`, alihkan ke `Reconnecting` agar ACK updater tidak timeout!
+                        let timed_out_initial = host.status_kind == DisplayStateKind::Connecting
+                            && !host.browser.is_running()
+                            && matches!(host.health.current_result(), HealthResult::Checking)
+                            && host
+                                .connecting_since
+                                .map(|t| t.elapsed().as_secs() >= INITIAL_HEALTH_CHECK_TIMEOUT_SECS)
+                                .unwrap_or(false);
+                        if timed_out_initial {
+                            if let (Ok(url), Some(mon)) = (
+                                normalize_and_validate_url(&host.config.queue_url),
+                                resolve_target_monitor(
+                                    &host.monitors,
+                                    &host.config,
+                                    host.preview_on_primary,
+                                ),
+                            ) {
+                                logger::warn("Pemeriksaan koneksi awal melebihi 9 detik; beralih ke mode Reconnecting.");
+                                host.enter_reconnecting_state(
+                                    &mon,
+                                    &url,
+                                    "Server belum merespons dalam batas waktu awal",
+                                );
+                            }
+                        } else {
+                            host.sync_primary_alert();
+                        }
                     }
                     _ => {}
                 }

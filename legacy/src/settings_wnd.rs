@@ -24,7 +24,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::autostart::{self, to_wide_null};
 use crate::browser;
-use crate::config::{normalize_and_validate_url, AppConfig, MonitorSelectionMode};
+use crate::config::{
+    normalize_and_validate_url, normalize_optional_url, AppConfig, MonitorSelectionMode,
+};
 use crate::monitor::{enumerate_monitors, MonitorInfo};
 
 const SETTINGS_WND_CLASS: &str = "SigitaDisplayLegacySettingsWnd";
@@ -59,6 +61,7 @@ const ID_BTN_CHECK_UPDATE: i32 = 1020;
 const ID_BTN_OPEN_LOG: i32 = 1021;
 const ID_LBL_HOTKEY_TITLE: i32 = 1022;
 const ID_LBL_HOTKEY_DESC: i32 = 1023;
+const ID_EDIT_HEALTH_URL: i32 = 1024;
 
 struct SettingsDialogState {
     hwnd: HWND,
@@ -149,9 +152,9 @@ pub fn open_or_focus_settings(
             title_w.as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             140,
-            70,
+            12,
             660,
-            670,
+            708,
             0,
             0,
             hinst,
@@ -265,43 +268,45 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("STATIC", "Status Live: ...", 0, 0, 18, 40, 610, 22, ID_LBL_STATUS, f_reg);
 
     // Group 1: Website Antrian
-    mk("BUTTON", "1. Website Antrian (Local Network)", BS_GROUPBOX as u32, 0, 16, 70, 616, 76, 0, f_bold);
-    mk("STATIC", "URL:", 0, 0, 30, 100, 44, 22, 0, f_reg);
-    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 78, 96, 538, 26, ID_EDIT_URL, f_reg);
+    mk("BUTTON", "1. Website Antrian (Local Network)", BS_GROUPBOX as u32, 0, 16, 70, 616, 112, 0, f_bold);
+    mk("STATIC", "URL Utama:", 0, 0, 30, 98, 92, 22, 0, f_reg);
+    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 126, 94, 490, 26, ID_EDIT_URL, f_reg);
+    mk("STATIC", "URL API (ops.):", 0, 0, 30, 134, 92, 22, 0, f_reg);
+    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 126, 130, 490, 26, ID_EDIT_HEALTH_URL, f_reg);
 
     // Group 2: Multi-Monitor & Multi-GPU
-    mk("BUTTON", "2. Layar Tujuan (Motherboard iGPU & VGA External)", BS_GROUPBOX as u32, 0, 16, 156, 616, 144, 0, f_bold);
-    mk("BUTTON", "Otomatis Second Screen (Disarankan)", BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP, 0, 30, 184, 260, 22, ID_RADIO_AUTO, f_reg);
-    mk("BUTTON", "Pilih Monitor Spesifik", BS_AUTORADIOBUTTON as u32 | WS_TABSTOP, 0, 300, 184, 180, 22, ID_RADIO_SPEC, f_reg);
-    mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 30, 214, 586, 200, ID_COMBO_MON, f_reg);
-    mk("BUTTON", "Scan Ulang Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 30, 254, 140, 30, ID_BTN_RESCAN, f_reg);
-    mk("BUTTON", "Identifikasi Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 180, 254, 150, 30, ID_BTN_IDENTIFY, f_reg);
-    mk("BUTTON", "Simpan & Preview", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 254, 170, 30, ID_BTN_PREVIEW, f_reg);
+    mk("BUTTON", "2. Layar Tujuan (Motherboard iGPU & VGA External)", BS_GROUPBOX as u32, 0, 16, 192, 616, 144, 0, f_bold);
+    mk("BUTTON", "Otomatis Second Screen (Disarankan)", BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP, 0, 30, 220, 260, 22, ID_RADIO_AUTO, f_reg);
+    mk("BUTTON", "Pilih Monitor Spesifik", BS_AUTORADIOBUTTON as u32 | WS_TABSTOP, 0, 300, 220, 180, 22, ID_RADIO_SPEC, f_reg);
+    mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 30, 250, 586, 200, ID_COMBO_MON, f_reg);
+    mk("BUTTON", "Scan Ulang Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 30, 290, 140, 30, ID_BTN_RESCAN, f_reg);
+    mk("BUTTON", "Identifikasi Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 180, 290, 150, 30, ID_BTN_IDENTIFY, f_reg);
+    mk("BUTTON", "Simpan & Preview", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 290, 170, 30, ID_BTN_PREVIEW, f_reg);
 
     // Group 3: Browser & Perilaku Windows
-    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 310, 616, 260, 0, f_bold);
-    mk("STATIC", "Browser (opsional, kosong = auto Chrome/Edge):", 0, 0, 30, 336, 340, 20, 0, f_reg);
-    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 30, 358, 586, 25, ID_EDIT_BROWSER, f_reg);
+    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 346, 616, 260, 0, f_bold);
+    mk("STATIC", "Browser (opsional, kosong = auto Chrome/Edge):", 0, 0, 30, 372, 340, 20, 0, f_reg);
+    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 30, 394, 586, 25, ID_EDIT_BROWSER, f_reg);
 
-    mk("BUTTON", "Auto-Start saat Boot Windows (HKCU, tanpa Admin/UAC)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 394, 420, 22, ID_CHK_AUTOSTART, f_reg);
-    mk("BUTTON", "Cegah Layar Tidur & Screensaver", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 420, 280, 22, ID_CHK_SLEEP, f_reg);
-    mk("BUTTON", "Always on Top (Selalu di Atas)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 330, 420, 260, 22, ID_CHK_ONTOP, f_reg);
-    mk("BUTTON", "Aktifkan Layar Antrian", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 446, 260, 22, ID_CHK_ENABLED, f_reg);
+    mk("BUTTON", "Auto-Start saat Boot Windows (HKCU, tanpa Admin/UAC)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 430, 420, 22, ID_CHK_AUTOSTART, f_reg);
+    mk("BUTTON", "Cegah Layar Tidur & Screensaver", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 456, 280, 22, ID_CHK_SLEEP, f_reg);
+    mk("BUTTON", "Always on Top (Selalu di Atas)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 330, 456, 260, 22, ID_CHK_ONTOP, f_reg);
+    mk("BUTTON", "Aktifkan Layar Antrian", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 482, 260, 22, ID_CHK_ENABLED, f_reg);
 
-    mk("STATIC", "Jeda Startup (detik):", 0, 0, 30, 480, 140, 22, 0, f_reg);
-    mk("EDIT", "4", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 175, 476, 60, 24, ID_EDIT_DELAY, f_reg);
+    mk("STATIC", "Jeda Startup (detik):", 0, 0, 30, 516, 140, 22, 0, f_reg);
+    mk("EDIT", "4", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 175, 512, 60, 24, ID_EDIT_DELAY, f_reg);
 
-    mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 480, 170, 22, 0, f_reg);
-    mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 476, 60, 24, ID_EDIT_RETRY, f_reg);
+    mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 516, 170, 22, 0, f_reg);
+    mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 512, 60, 24, ID_EDIT_RETRY, f_reg);
 
-    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 512, 586, 20, ID_LBL_HOTKEY_TITLE, f_bold);
-    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan pintasan darurat untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 532, 586, 32, ID_LBL_HOTKEY_DESC, f_reg);
+    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 548, 586, 20, ID_LBL_HOTKEY_TITLE, f_bold);
+    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan pintasan darurat untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 568, 586, 32, ID_LBL_HOTKEY_DESC, f_reg);
 
     // Bottom buttons
-    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 584, 134, 32, ID_BTN_UNINSTALL, f_reg);
-    mk("BUTTON", "Buka Log", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 158, 584, 96, 32, ID_BTN_OPEN_LOG, f_reg);
-    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 584, 118, 32, ID_BTN_TRAY, f_reg);
-    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 584, 140, 32, ID_BTN_SAVE, f_bold);
+    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 620, 134, 32, ID_BTN_UNINSTALL, f_reg);
+    mk("BUTTON", "Buka Log", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 158, 620, 96, 32, ID_BTN_OPEN_LOG, f_reg);
+    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 620, 118, 32, ID_BTN_TRAY, f_reg);
+    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 620, 140, 32, ID_BTN_SAVE, f_bold);
 }
 
 fn refresh_controls(
@@ -314,6 +319,11 @@ fn refresh_controls(
     let monitors = enumerate_monitors();
     set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
     set_ctrl_text(hwnd, ID_EDIT_URL, &config.queue_url);
+    set_ctrl_text(
+        hwnd,
+        ID_EDIT_HEALTH_URL,
+        config.health_check_url.as_deref().unwrap_or(""),
+    );
 
     let detected_browser = browser::detect_browser(config.browser_path.as_deref())
         .map(|p| p.to_string_lossy().to_string())
@@ -482,6 +492,15 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
         }
     };
 
+    let raw_health = get_ctrl_text(hwnd, ID_EDIT_HEALTH_URL);
+    let health_check_url = match normalize_optional_url(&raw_health) {
+        Ok(u) => u,
+        Err(e) => {
+            show_msg(hwnd, "URL Cek API Tidak Valid", &e, true);
+            return false;
+        }
+    };
+
     let mode = if is_checked(hwnd, ID_RADIO_SPEC) {
         MonitorSelectionMode::Specific
     } else {
@@ -542,6 +561,8 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
         prevent_sleep: is_checked(hwnd, ID_CHK_SLEEP),
         retry_interval_secs: retry,
         display_enabled: is_checked(hwnd, ID_CHK_ENABLED),
+        health_check_url,
+        allow_insecure_https_health_check: existing.allow_insecure_https_health_check,
         browser_path,
         extra: existing.extra,
     };
