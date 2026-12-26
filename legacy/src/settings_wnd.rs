@@ -436,6 +436,7 @@ fn handle_save(hwnd: HWND) {
         .unwrap_or(5)
         .clamp(2, 60);
 
+    let existing = AppConfig::load();
     let cfg = AppConfig {
         queue_url: url,
         monitor_mode: mode,
@@ -448,6 +449,7 @@ fn handle_save(hwnd: HWND) {
         retry_interval_secs: retry,
         display_enabled: is_checked(hwnd, ID_CHK_ENABLED),
         browser_path,
+        extra: existing.extra,
     };
 
     if let Err(e) = cfg.save() {

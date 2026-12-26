@@ -3,6 +3,7 @@
 mod autostart;
 mod browser;
 mod config;
+mod health;
 mod monitor;
 mod overlay;
 mod settings_wnd;
@@ -23,11 +24,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::autostart::{to_wide_null, SingleInstanceGuard};
-use crate::browser::{apply_prevent_sleep, detect_browser, is_server_reachable, BrowserDisplay};
+use crate::browser::{apply_prevent_sleep, detect_browser, BrowserDisplay};
 use crate::config::{
     normalize_and_validate_url, AppConfig, DisplayStateKind, HOST_WND_CLASS, WM_APP_OPEN_SETTINGS,
     WM_APP_QUIT,
 };
+use crate::health::{check_url_health, HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay::StatusBackdrop;
 use crate::settings_wnd::{
@@ -35,8 +37,9 @@ use crate::settings_wnd::{
     WM_SETTINGS_PREVIEW_TOGGLE, WM_SETTINGS_RELOAD, WM_SETTINGS_UNINSTALL,
 };
 use crate::tray::{
-    TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS,
-    MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
+    show_context_menu_for_hwnd, TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS,
+    MENU_OPEN_SETTINGS, MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY,
+    WM_TRAY_CALLBACK,
 };
 
 const TIMER_STARTUP_DELAY: usize = 1;
@@ -58,9 +61,11 @@ struct LegacyHost {
     status_text: String,
     preview_on_primary: bool,
     startup_ready: bool,
+    shutting_down: bool,
     tray: TrayController,
     browser: BrowserDisplay,
     backdrop: StatusBackdrop,
+    health: HealthMonitor,
 }
 
 impl LegacyHost {
@@ -72,10 +77,14 @@ impl LegacyHost {
     }
 
     fn sync_display(&mut self, force_restart: bool) {
+        if self.shutting_down {
+            return;
+        }
         self.monitors = enumerate_monitors();
         self.last_topology_sig = topology_signature(&self.monitors);
 
         if !self.startup_ready {
+            self.health.set_target(None, self.config.retry_interval_secs);
             self.set_status(
                 DisplayStateKind::Connecting,
                 format!("Menunggu startup ({} dtk)...", self.config.startup_delay_secs),
@@ -85,6 +94,7 @@ impl LegacyHost {
 
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect();
+            self.health.set_target(None, self.config.retry_interval_secs);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -96,6 +106,7 @@ impl LegacyHost {
             Ok(u) => u,
             Err(_) => {
                 self.cancel_reconnect();
+                self.health.set_target(None, self.config.retry_interval_secs);
                 self.browser.stop();
                 self.backdrop.hide();
                 apply_prevent_sleep(false);
@@ -109,6 +120,7 @@ impl LegacyHost {
             resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary)
         else {
             self.cancel_reconnect();
+            self.health.set_target(None, self.config.retry_interval_secs);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -120,6 +132,7 @@ impl LegacyHost {
         };
 
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
+            self.health.set_target(None, self.config.retry_interval_secs);
             self.browser.stop();
             self.backdrop.show(
                 &monitor,
@@ -136,29 +149,22 @@ impl LegacyHost {
         };
 
         apply_prevent_sleep(self.config.prevent_sleep);
+        self.health
+            .set_target(Some(valid_url.clone()), self.config.retry_interval_secs);
+
+        // Jika background health monitor melaporkan server/LAN sedang bermasalah saat aktif:
+        if let HealthResult::Unhealthy(reason) = self.health.current_result() {
+            self.enter_reconnecting_state(&monitor, &valid_url, &reason);
+            return;
+        }
 
         let url_changed = self.browser.current_url() != valid_url;
         let running = self.browser.is_running();
 
         if force_restart || url_changed || !running {
-            // Cek konektivitas server antrian lokal sebelum membuka browser
-            if !is_server_reachable(&valid_url) {
-                self.browser.stop();
-                let retry = self.config.retry_interval_secs.clamp(2, 60);
-                self.backdrop.show(
-                    &monitor,
-                    self.config.always_on_top,
-                    "Menghubungkan ke Server Antrian...",
-                    &valid_url,
-                    &format!("Server lokal belum merespons. Mencoba ulang setiap {retry} detik."),
-                );
-                self.set_status(
-                    DisplayStateKind::Reconnecting,
-                    format!("Menghubungkan ulang ({retry} dtk)..."),
-                );
-                unsafe {
-                    SetTimer(self.hwnd, TIMER_RECONNECT, retry * 1000, None);
-                }
+            // Cek kesehatan HTTP/TCP awal sebelum meluncurkan browser
+            if let HealthResult::Unhealthy(reason) = check_url_health(&valid_url) {
+                self.enter_reconnecting_state(&monitor, &valid_url, &reason);
                 return;
             }
 
@@ -214,6 +220,25 @@ impl LegacyHost {
         }
     }
 
+    fn enter_reconnecting_state(&mut self, monitor: &MonitorInfo, url: &str, reason: &str) {
+        self.browser.stop();
+        let retry = self.config.retry_interval_secs.clamp(2, 60);
+        self.backdrop.show(
+            monitor,
+            self.config.always_on_top,
+            "Menghubungkan ke Server Antrian...",
+            url,
+            &format!("{reason} • Mencoba ulang setiap {retry} detik."),
+        );
+        self.set_status(
+            DisplayStateKind::Reconnecting,
+            format!("Menghubungkan ulang ({retry} dtk)..."),
+        );
+        unsafe {
+            SetTimer(self.hwnd, TIMER_RECONNECT, retry * 1000, None);
+        }
+    }
+
     fn cancel_reconnect(&self) {
         unsafe {
             KillTimer(self.hwnd, TIMER_RECONNECT);
@@ -252,20 +277,27 @@ impl LegacyHost {
         }
     }
 
+    /// Shutdown aman tanpa re-entrancy RefCell:
+    /// TIDAK memanggil `DestroyWindow(self.hwnd)` saat borrow masih aktif!
+    /// Cukup bersihkan resource + `PostQuitMessage(0)`, lalu `DestroyWindow` dipanggil setelah message loop berakhir.
     fn shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
         self.cancel_reconnect();
         unsafe {
             KillTimer(self.hwnd, TIMER_STARTUP_DELAY);
             KillTimer(self.hwnd, TIMER_DISPLAY_DEBOUNCE);
             KillTimer(self.hwnd, TIMER_WATCHDOG);
         }
+        self.health.stop();
         settings_wnd::destroy_settings_if_open();
         apply_prevent_sleep(false);
         self.browser.stop();
         self.backdrop.hide();
         self.tray.remove();
         unsafe {
-            DestroyWindow(self.hwnd);
             PostQuitMessage(0);
         }
     }
@@ -341,6 +373,7 @@ fn main() {
     let tray = TrayController::new(hwnd);
     let monitors = enumerate_monitors();
     let last_topology_sig = topology_signature(&monitors);
+    let health = HealthMonitor::start(hwnd);
 
     let need_delay = is_autostart && config.startup_delay_secs > 0;
     let should_open_settings = !is_autostart || !config.has_valid_url();
@@ -355,9 +388,11 @@ fn main() {
         status_text: "Memulai...".to_string(),
         preview_on_primary: false,
         startup_ready: !need_delay,
+        shutting_down: false,
         tray,
         browser: BrowserDisplay::new(),
         backdrop: StatusBackdrop::new(),
+        health,
     };
 
     host.sync_display(true);
@@ -369,7 +404,7 @@ fn main() {
         }
     }
 
-    // Watchdog 2.5 detik: cek perubahan topologi monitor & pin ulang posisi browser di second screen
+    // Watchdog 2.5 detik: cek perubahan topologi monitor & jaga posisi tanpa mencuri fokus
     unsafe {
         SetTimer(hwnd, TIMER_WATCHDOG, 2500, None);
     }
@@ -390,9 +425,13 @@ fn main() {
         }
     }
 
+    // Lepaskan state terlebih dahulu, baru DestroyWindow (0% risiko RefCell re-entrancy!)
     HOST.with(|slot| {
         *slot.borrow_mut() = None;
     });
+    unsafe {
+        DestroyWindow(hwnd);
+    }
 }
 
 unsafe extern "system" fn host_wnd_proc(
@@ -401,8 +440,42 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Khusus klik kanan/kiri Tray: ambil snapshot dulu, LEPASKAN borrow sebelum TrackPopupMenuEx!
+    if msg == WM_TRAY_CALLBACK {
+        let mouse_msg = (lparam & 0xFFFF) as u32;
+        if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+            let snapshot = HOST.with(|slot| {
+                let Ok(borrow) = slot.try_borrow() else {
+                    return None;
+                };
+                borrow.as_ref().map(|h| {
+                    (
+                        format!("Status: {}", h.status_text),
+                        h.config.display_enabled,
+                        h.preview_on_primary,
+                    )
+                })
+            });
+
+            if let Some((line, enabled, preview)) = snapshot {
+                if let Some(cmd) = show_context_menu_for_hwnd(hwnd, &line, enabled, preview) {
+                    HOST.with(|slot| {
+                        if let Ok(mut borrow) = slot.try_borrow_mut() {
+                            if let Some(host) = borrow.as_mut() {
+                                host.handle_menu_cmd(cmd);
+                            }
+                        }
+                    });
+                }
+            }
+            return 0;
+        }
+    }
+
     HOST.with(|slot| {
-        let mut borrow = slot.borrow_mut();
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         let Some(host) = borrow.as_mut() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
@@ -415,19 +488,8 @@ unsafe extern "system" fn host_wnd_proc(
         match msg {
             WM_TRAY_CALLBACK => {
                 let mouse_msg = (lparam & 0xFFFF) as u32;
-                match mouse_msg {
-                    WM_LBUTTONDBLCLK => host.open_settings(),
-                    WM_RBUTTONUP | WM_LBUTTONUP => {
-                        let line = format!("Status: {}", host.status_text);
-                        if let Some(cmd) = host.tray.show_context_menu(
-                            &line,
-                            host.config.display_enabled,
-                            host.preview_on_primary,
-                        ) {
-                            host.handle_menu_cmd(cmd);
-                        }
-                    }
-                    _ => {}
+                if mouse_msg == WM_LBUTTONDBLCLK {
+                    host.open_settings();
                 }
                 0
             }
@@ -437,6 +499,12 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_APP_QUIT => {
                 host.shutdown();
+                0
+            }
+            WM_APP_HEALTH_UPDATE => {
+                // Status kesehatan server/LAN berubah (putus atau pulih) -> sinkronkan display
+                let recovered = matches!(host.health.current_result(), HealthResult::Healthy);
+                host.sync_display(recovered);
                 0
             }
             WM_SETTINGS_APPLIED => {

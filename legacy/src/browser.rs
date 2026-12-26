@@ -1,26 +1,29 @@
-use std::collections::HashSet;
-use std::net::{TcpStream, ToSocketAddrs};
-use std::os::windows::process::CommandExt;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
     GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_THICKFRAME,
+    SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
-use crate::config::{self, parse_host_port};
+use crate::config;
 use crate::monitor::MonitorInfo;
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn apply_prevent_sleep(active: bool) {
     unsafe {
@@ -32,7 +35,7 @@ pub fn apply_prevent_sleep(active: bool) {
     }
 }
 
-/// Mendeteksi browser berbasis Chromium (Edge / Chrome / Chromium / Brave) yang terpasang di Win 7 / 10 / 11.
+/// Mendeteksi browser berbasis Chromium (Chrome / Edge / Chromium / Brave / Supermium) di Win 7/10/11.
 pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = custom_path {
         let trimmed = p.trim();
@@ -47,15 +50,12 @@ pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
 
     let candidates = [
-        // Google Chrome (paling sering ada di Win 7 maupun Win 10/11)
         format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
         format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
         format!(r"{local}\Google\Chrome\Application\chrome.exe"),
-        // Microsoft Edge (bawaan Win 10/11 dan sering ada di Win 7)
         format!(r"{pf86}\Microsoft\Edge\Application\msedge.exe"),
         format!(r"{pf}\Microsoft\Edge\Application\msedge.exe"),
         format!(r"{local}\Microsoft\Edge\Application\msedge.exe"),
-        // Chromium / Brave / Supermium (populer di Win 7 modern)
         format!(r"{local}\Chromium\Application\chrome.exe"),
         format!(r"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe"),
         format!(r"{pf86}\BraveSoftware\Brave-Browser\Application\brave.exe"),
@@ -72,26 +72,88 @@ pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Mengecek cepat apakah server antrian local network sudah menerima koneksi TCP.
-pub fn is_server_reachable(valid_url: &str) -> bool {
-    let Some((host, port)) = parse_host_port(valid_url) else {
-        return true;
-    };
-    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
-        return false;
-    };
-    for addr in addrs {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).is_ok() {
-            return true;
+/// Wrapper aman Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+/// Seluruh proses anak Chromium yang dijalankan Sigita berada di dalam Job ini sehingga:
+/// 1. Kita bisa memverifikasi kepemilikan HWND secara pasti (`IsProcessInJob`),
+/// 2. Saat berhenti/crash, HANYA proses milik Sigita yang dihentikan — 0% risiko menyentuh aplikasi petugas!
+pub struct ProcessJob {
+    handle: HANDLE,
+}
+
+impl ProcessJob {
+    pub fn create() -> Result<Self, String> {
+        let handle = unsafe { CreateJobObjectW(null(), null()) };
+        if handle == 0 {
+            return Err("Gagal membuat Windows Job Object.".to_string());
+        }
+
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err("Gagal mengonfigurasi JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.".to_string());
+        }
+
+        Ok(Self { handle })
+    }
+
+    pub fn assign_process(&self, process_handle: HANDLE) -> bool {
+        unsafe { AssignProcessToJobObject(self.handle, process_handle) != 0 }
+    }
+
+    /// Memverifikasi apakah sebuah PID benar-benar milik Job Object ini (tersedia sejak Windows Vista/7).
+    pub fn contains_pid(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if hproc == 0 {
+                return false;
+            }
+            let mut in_job: BOOL = 0;
+            let ok = IsProcessInJob(hproc, self.handle, &mut in_job) != 0;
+            CloseHandle(hproc);
+            ok && in_job != 0
         }
     }
-    false
+
+    pub fn terminate(&self) {
+        if self.handle != 0 {
+            unsafe {
+                TerminateJobObject(self.handle, 0);
+            }
+        }
+    }
+}
+
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                TerminateJobObject(self.handle, 0);
+                CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
 }
 
 pub struct BrowserDisplay {
+    job: Option<ProcessJob>,
     child: Option<Child>,
     browser_hwnd: HWND,
-    known_pre_hwnds: HashSet<HWND>,
     active_url: String,
     active_browser: Option<PathBuf>,
     last_monitor: Option<MonitorInfo>,
@@ -101,9 +163,9 @@ pub struct BrowserDisplay {
 impl BrowserDisplay {
     pub fn new() -> Self {
         Self {
+            job: None,
             child: None,
             browser_hwnd: 0,
-            known_pre_hwnds: HashSet::new(),
             active_url: String::new(),
             active_browser: None,
             last_monitor: None,
@@ -113,7 +175,11 @@ impl BrowserDisplay {
 
     pub fn is_running(&mut self) -> bool {
         if self.browser_hwnd != 0 && unsafe { IsWindow(self.browser_hwnd) != 0 } {
-            return true;
+            // Pastikan HWND tersebut memang masih milik Job kita
+            if self.hwnd_belongs_to_us(self.browser_hwnd) {
+                return true;
+            }
+            self.browser_hwnd = 0;
         }
         if let Some(ref mut child) = self.child {
             match child.try_wait() {
@@ -122,6 +188,11 @@ impl BrowserDisplay {
                     self.child = None;
                 }
             }
+        }
+        // Cek apakah ada jendela milik Job Object kita yang masih aktif (Chromium kadang respawn proses UI)
+        if let Some(hwnd) = self.find_owned_browser_window() {
+            self.browser_hwnd = hwnd;
+            return true;
         }
         false
     }
@@ -141,8 +212,7 @@ impl BrowserDisplay {
         let _ = config::ensure_app_dirs();
         let profile_dir = config::browser_profile_dir();
 
-        // Snapshot window browser yang sudah terbuka sebelum launch agar kita selalu menangkap window milik kita
-        self.known_pre_hwnds = snapshot_visible_top_windows();
+        let job = ProcessJob::create()?;
 
         let pos_arg = format!("--window-position={},{}", monitor.rect.left, monitor.rect.top);
         let size_arg = format!(
@@ -172,6 +242,11 @@ impl BrowserDisplay {
             .spawn()
             .map_err(|e| format!("Gagal menjalankan browser {}: {e}", browser_exe.display()))?;
 
+        // Masukkan proses browser ke Job Object segera setelah dibuat
+        let raw_handle = child.as_raw_handle() as HANDLE;
+        let _ = job.assign_process(raw_handle);
+
+        self.job = Some(job);
         self.child = Some(child);
         self.browser_hwnd = 0;
         self.active_url = url.to_string();
@@ -181,75 +256,68 @@ impl BrowserDisplay {
         Ok(())
     }
 
-    /// Memastikan jendela browser terpasang tepat di koordinat monitor target (aman lintas iGPU & VGA External).
+    /// Menjaga posisi browser pada monitor target TANPA mencuri fokus dari layar utama petugas!
+    /// Hanya memanggil `SetWindowPos(..., SWP_NOACTIVATE)` bila rect/style/z-order benar-benar berubah.
     pub fn enforce_monitor_bounds(&mut self, monitor: &MonitorInfo, always_on_top: bool) {
         self.last_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
 
-        if self.browser_hwnd == 0 || unsafe { IsWindow(self.browser_hwnd) == 0 } {
-            if let Some(found) = self.find_spawned_window() {
-                self.browser_hwnd = found;
-            }
+        if self.browser_hwnd == 0
+            || unsafe { IsWindow(self.browser_hwnd) == 0 }
+            || !self.hwnd_belongs_to_us(self.browser_hwnd)
+        {
+            self.browser_hwnd = self.find_owned_browser_window().unwrap_or(0);
         }
 
         if self.browser_hwnd != 0 {
-            pin_hwnd_to_monitor(self.browser_hwnd, monitor, always_on_top);
+            pin_hwnd_no_activate(self.browser_hwnd, monitor, always_on_top);
         }
     }
 
-    fn find_spawned_window(&self) -> Option<HWND> {
-        let target_pid = self.child.as_ref().map(|c| c.id());
-        let all = snapshot_visible_top_windows();
-
-        // 1. Cari window milik PID child langsung
-        if let Some(pid) = target_pid {
-            for &hwnd in &all {
-                let mut wpid: u32 = 0;
-                unsafe {
-                    GetWindowThreadProcessId(hwnd, &mut wpid);
-                }
-                if wpid == pid {
-                    return Some(hwnd);
-                }
+    fn hwnd_belongs_to_us(&self, hwnd: HWND) -> bool {
+        let mut wpid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut wpid);
+        }
+        if wpid == 0 {
+            return false;
+        }
+        if let Some(ref child) = self.child {
+            if wpid == child.id() {
+                return true;
             }
         }
+        if let Some(ref job) = self.job {
+            if job.contains_pid(wpid) {
+                return true;
+            }
+        }
+        false
+    }
 
-        // 2. Fallback: window baru yang muncul setelah launch (Chromium kadang spawn subprocess UI baru)
+    /// Mencari jendela top-level yang 100% TERVERIFIKASI milik proses/Job Object Sigita.
+    /// TIDAK PERNAH mengambil sembarang jendela baru milik aplikasi petugas!
+    fn find_owned_browser_window(&self) -> Option<HWND> {
+        let all = snapshot_visible_top_windows();
         for &hwnd in &all {
-            if !self.known_pre_hwnds.contains(&hwnd) {
+            if self.hwnd_belongs_to_us(hwnd) {
                 return Some(hwnd);
             }
         }
-
         None
     }
 
+    /// Menghentikan HANYA pohon proses browser di dalam Job Object milik Sigita.
+    /// Tidak pernah menjalankan `taskkill` pada PID yang tidak terverifikasi!
     pub fn stop(&mut self) {
-        if self.browser_hwnd != 0 && unsafe { IsWindow(self.browser_hwnd) != 0 } {
-            let mut pid: u32 = 0;
-            unsafe {
-                GetWindowThreadProcessId(self.browser_hwnd, &mut pid);
-                PostMessageW(self.browser_hwnd, WM_CLOSE, 0, 0);
-            }
-            if pid != 0 {
-                // Pastikan proses Chromium profile terisolasi benar-benar tertutup
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-            }
+        if let Some(job) = self.job.take() {
+            job.terminate();
+            drop(job);
         }
-
         if let Some(mut child) = self.child.take() {
-            let pid = child.id();
             let _ = child.kill();
             let _ = child.wait();
-            let _ = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
         }
-
         self.browser_hwnd = 0;
         self.last_monitor = None;
     }
@@ -262,20 +330,45 @@ impl Drop for BrowserDisplay {
     }
 }
 
-fn pin_hwnd_to_monitor(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
+/// Memasang jendela secara borderless di monitor target TANPA `SW_RESTORE` (tidak pernah mencuri fokus!).
+/// Jika jendela sudah berada di koordinat, style, dan z-order yang benar, fungsi ini menjadi no-op.
+fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
     unsafe {
-        ShowWindow(hwnd, SW_RESTORE);
-        // Paksa borderless fullscreen (hapus titlebar & resize border) + sembunyikan dari Alt-Tab/Taskbar
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let new_style = (style & !((WS_CAPTION | WS_THICKFRAME) as isize)) | (WS_POPUP as isize);
-        if new_style != style {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
+        let target_style = (style & !((WS_CAPTION | WS_THICKFRAME) as isize)) | (WS_POPUP as isize);
+        let style_changed = target_style != style;
+        if style_changed {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, target_style);
         }
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let new_ex = ex_style | (WS_EX_TOOLWINDOW as isize);
-        if new_ex != ex_style {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
+        let target_ex = ex_style | (WS_EX_TOOLWINDOW as isize);
+        let ex_changed = target_ex != ex_style;
+        if ex_changed {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target_ex);
+        }
+
+        let is_topmost_now = (ex_style & (WS_EX_TOPMOST as isize)) != 0;
+        let z_changed = is_topmost_now != always_on_top;
+
+        let mut cur_rc: RECT = zeroed();
+        let rect_ok = GetWindowRect(hwnd, &mut cur_rc) != 0;
+        let rect_changed = !rect_ok
+            || cur_rc.left != monitor.rect.left
+            || cur_rc.top != monitor.rect.top
+            || cur_rc.right != monitor.rect.right
+            || cur_rc.bottom != monitor.rect.bottom;
+
+        let is_minimized = IsIconic(hwnd) != 0;
+        let is_visible = IsWindowVisible(hwnd) != 0;
+
+        if !style_changed && !ex_changed && !z_changed && !rect_changed && !is_minimized && is_visible {
+            return;
+        }
+
+        if is_minimized || !is_visible {
+            // SW_SHOWNOACTIVATE memunculkan/restore window TANPA mengambil fokus keyboard petugas
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
         let z = if always_on_top {
@@ -283,6 +376,11 @@ fn pin_hwnd_to_monitor(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
         } else {
             HWND_NOTOPMOST
         };
+        let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        if style_changed || ex_changed {
+            flags |= SWP_FRAMECHANGED;
+        }
+
         SetWindowPos(
             hwnd,
             z,
@@ -290,27 +388,40 @@ fn pin_hwnd_to_monitor(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
             monitor.rect.top,
             monitor.rect.width(),
             monitor.rect.height(),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            flags,
         );
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let set = &mut *(lparam as *mut HashSet<HWND>);
+    let list = &mut *(lparam as *mut Vec<HWND>);
     if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
-        set.insert(hwnd);
+        list.push(hwnd);
     }
     1
 }
 
-fn snapshot_visible_top_windows() -> HashSet<HWND> {
-    let mut set = HashSet::new();
+fn snapshot_visible_top_windows() -> Vec<HWND> {
+    let mut list = Vec::new();
     unsafe {
         EnumWindows(
             Some(enum_windows_proc),
-            &mut set as *mut HashSet<HWND> as LPARAM,
+            &mut list as *mut Vec<HWND> as LPARAM,
         );
     }
-    set
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_object_tracks_only_assigned_process() {
+        let job = ProcessJob::create().expect("Job Object harus berhasil dibuat di Windows");
+        let my_pid = std::process::id();
+        // Proses test kita sendiri BELUM di-assign ke job baru ini -> harus false!
+        assert!(!job.contains_pid(my_pid));
+        assert!(!job.contains_pid(0));
+    }
 }

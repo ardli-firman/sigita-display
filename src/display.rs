@@ -155,6 +155,10 @@ impl DisplayWindow {
         self.is_visible
     }
 
+    pub fn has_webview(&self) -> bool {
+        self.webview.is_some()
+    }
+
     /// Membuat atau membuat ulang instance WebView2 (berguna saat boot maupun recovery GPU/crash).
     pub fn init_webview2(&mut self) -> Result<()> {
         let _ = app_info::ensure_app_dirs();

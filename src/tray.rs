@@ -149,112 +149,15 @@ impl TrayController {
     }
 
     /// Menampilkan popup menu System Tray dan mengembalikan ID aksi yang dipilih user.
+    /// Dipanggil lewat helper bebas-borrow `show_context_menu_for_hwnd` agar aman dari RefCell re-entrancy.
+    #[allow(dead_code)]
     pub fn show_context_menu(
         &self,
         status_line: &str,
         display_enabled: bool,
         preview_on_primary: bool,
     ) -> Option<u32> {
-        unsafe {
-            let hmenu = CreatePopupMenu().ok()?;
-
-            let status_w = to_wide_null(status_line);
-            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let settings_w = to_wide_null("Buka Pengaturan...");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_OPEN_SETTINGS as usize,
-                PCWSTR(settings_w.as_ptr()),
-            );
-            let _ = SetMenuDefaultItem(hmenu, MENU_OPEN_SETTINGS, 0);
-
-            let reload_w = to_wide_null("Reload Halaman Antrian");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_RELOAD as usize,
-                PCWSTR(reload_w.as_ptr()),
-            );
-
-            let toggle_text = if display_enabled {
-                "Sembunyikan Layar Antrian"
-            } else {
-                "Tampilkan Layar Antrian"
-            };
-            let toggle_w = to_wide_null(toggle_text);
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_TOGGLE_DISPLAY as usize,
-                PCWSTR(toggle_w.as_ptr()),
-            );
-
-            let identify_w = to_wide_null("Identifikasi Layar (Nomor & GPU)");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_IDENTIFY_SCREENS as usize,
-                PCWSTR(identify_w.as_ptr()),
-            );
-
-            let preview_w = to_wide_null("Preview di Layar Utama");
-            let preview_flags = MF_STRING
-                | if preview_on_primary {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                hmenu,
-                preview_flags,
-                MENU_PREVIEW_PRIMARY as usize,
-                PCWSTR(preview_w.as_ptr()),
-            );
-
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let update_w = to_wide_null("Cek Update (Manual)...");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_CHECK_UPDATE as usize,
-                PCWSTR(update_w.as_ptr()),
-            );
-
-            let quit_w = to_wide_null("Keluar dari Sigita Display");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                MENU_QUIT as usize,
-                PCWSTR(quit_w.as_ptr()),
-            );
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-
-            let cmd = TrackPopupMenuEx(
-                hmenu,
-                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-
-            // Best practice Win32 agar popup menu langsung hilang saat klik di luar
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, Default::default(), Default::default());
-            let _ = DestroyMenu(hmenu);
-
-            if cmd.0 > 0 {
-                Some(cmd.0 as u32)
-            } else {
-                None
-            }
-        }
+        show_context_menu_for_hwnd(self.hwnd, status_line, display_enabled, preview_on_primary)
     }
 
     pub fn remove(&mut self) {
@@ -264,6 +167,115 @@ impl TrayController {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
             self.added = false;
+        }
+    }
+}
+
+/// Menampilkan popup menu System Tray tanpa menahan borrow pada `HostState`.
+/// Penting: `TrackPopupMenuEx` menjalankan nested Win32 message loop; dipanggil di luar `RefCell::borrow_mut()`.
+pub fn show_context_menu_for_hwnd(
+    hwnd: HWND,
+    status_line: &str,
+    display_enabled: bool,
+    preview_on_primary: bool,
+) -> Option<u32> {
+    unsafe {
+        let hmenu = CreatePopupMenu().ok()?;
+
+        let status_w = to_wide_null(status_line);
+        let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let settings_w = to_wide_null("Buka Pengaturan...");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_OPEN_SETTINGS as usize,
+            PCWSTR(settings_w.as_ptr()),
+        );
+        let _ = SetMenuDefaultItem(hmenu, MENU_OPEN_SETTINGS, 0);
+
+        let reload_w = to_wide_null("Reload Halaman Antrian");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_RELOAD as usize,
+            PCWSTR(reload_w.as_ptr()),
+        );
+
+        let toggle_text = if display_enabled {
+            "Sembunyikan Layar Antrian"
+        } else {
+            "Tampilkan Layar Antrian"
+        };
+        let toggle_w = to_wide_null(toggle_text);
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_TOGGLE_DISPLAY as usize,
+            PCWSTR(toggle_w.as_ptr()),
+        );
+
+        let identify_w = to_wide_null("Identifikasi Layar (Nomor & GPU)");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_IDENTIFY_SCREENS as usize,
+            PCWSTR(identify_w.as_ptr()),
+        );
+
+        let preview_w = to_wide_null("Preview di Layar Utama");
+        let preview_flags = MF_STRING
+            | if preview_on_primary {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            hmenu,
+            preview_flags,
+            MENU_PREVIEW_PRIMARY as usize,
+            PCWSTR(preview_w.as_ptr()),
+        );
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let update_w = to_wide_null("Cek Update (Manual)...");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_CHECK_UPDATE as usize,
+            PCWSTR(update_w.as_ptr()),
+        );
+
+        let quit_w = to_wide_null("Keluar dari Sigita Display");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_QUIT as usize,
+            PCWSTR(quit_w.as_ptr()),
+        );
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+
+        let _ = PostMessageW(Some(hwnd), WM_NULL, Default::default(), Default::default());
+        let _ = DestroyMenu(hmenu);
+
+        if cmd.0 > 0 {
+            Some(cmd.0 as u32)
+        } else {
+            None
         }
     }
 }

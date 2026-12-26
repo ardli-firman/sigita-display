@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use url::Url;
 
@@ -35,6 +36,11 @@ pub struct AppConfig {
     pub prevent_sleep: bool,
     pub retry_interval_secs: u32,
     pub display_enabled: bool,
+    /// Disinkronkan dengan Legacy Engine agar path browser kustom tidak hilang saat config disimpan dari Modern.
+    pub browser_path: Option<String>,
+    /// Menjaga field tambahan masa depan tetap utuh lintas versi/engine.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AppConfig {
@@ -50,6 +56,8 @@ impl Default for AppConfig {
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
+            browser_path: None,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -194,5 +202,23 @@ mod tests {
     fn url_validation_rejects_empty_and_bad_scheme() {
         assert!(normalize_and_validate_url("   ").is_err());
         assert!(normalize_and_validate_url("ftp://192.168.1.10").is_err());
+    }
+
+    #[test]
+    fn config_preserves_legacy_browser_path_and_extra_fields() {
+        let json = r#"{
+            "queue_url": "http://192.168.1.10/antrian",
+            "browser_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "future_flag": true
+        }"#;
+        let parsed: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.browser_path.as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        );
+        let reserialized = serde_json::to_string(&parsed).unwrap();
+        let reparsed: AppConfig = serde_json::from_str(&reserialized).unwrap();
+        assert_eq!(reparsed.browser_path, parsed.browser_path);
+        assert_eq!(reparsed.extra.get("future_flag"), Some(&serde_json::Value::Bool(true)));
     }
 }

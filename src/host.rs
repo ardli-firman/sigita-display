@@ -30,8 +30,9 @@ use crate::instance::{self, IpcCommand, IpcResponse};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay;
 use crate::tray::{
-    TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS,
-    MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
+    show_context_menu_for_hwnd, TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS,
+    MENU_OPEN_SETTINGS, MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY,
+    WM_TRAY_CALLBACK,
 };
 
 const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
@@ -43,6 +44,14 @@ const TIMER_STARTUP_DELAY: usize = 1;
 const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_TOPOLOGY_POLL: usize = 3;
 const TIMER_RECONNECT: usize = 4;
+const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
+
+/// Menghitung jeda backoff bertahap untuk recovery WebView2 setelah crash (maksimal 60 detik).
+pub fn compute_recovery_backoff_secs(base_secs: u32, attempt: u32) -> u32 {
+    let base = base_secs.clamp(2, 30);
+    let shift = attempt.min(4);
+    base.saturating_mul(1u32 << shift).min(60)
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -62,6 +71,8 @@ struct HostState {
     preview_on_primary: bool,
     startup_ready: bool,
     is_reconnecting: bool,
+    shutting_down: bool,
+    webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
     ipc_rx: Receiver<(IpcCommand, Sender<IpcResponse>)>,
@@ -70,6 +81,9 @@ struct HostState {
 
 impl HostState {
     fn sync_display_and_status(&mut self, force_navigate: bool) {
+        if self.shutting_down {
+            return;
+        }
         self.monitors = enumerate_monitors();
         self.last_topology_sig = topology_signature(&self.monitors);
         self.status.monitor_count = self.monitors.len();
@@ -260,6 +274,7 @@ impl HostState {
 
         if info.success {
             self.is_reconnecting = false;
+            self.webview_recovery_attempts = 0;
             self.cancel_reconnect_timer();
             let mon_label = self.status.active_monitor_label.clone();
             let adapter = self.status.active_adapter_name.clone();
@@ -289,10 +304,75 @@ impl HostState {
     }
 
     fn handle_process_failed(&mut self) {
-        if let Err(e) = self.display.recreate_after_crash() {
-            tracing::error!("Recovery WebView2 gagal: {e:#}");
-            if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
-                self.schedule_reconnect(&url, 11);
+        self.attempt_webview_recovery();
+    }
+
+    fn attempt_webview_recovery(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        if self.webview_recovery_attempts >= MAX_WEBVIEW_RECOVERY_ATTEMPTS {
+            tracing::error!(
+                "Recovery WebView2 telah mencapai batas maksimal ({MAX_WEBVIEW_RECOVERY_ATTEMPTS}x)."
+            );
+            self.is_reconnecting = false;
+            self.cancel_reconnect_timer();
+            let mon_label = self.status.active_monitor_label.clone();
+            let adapter = self.status.active_adapter_name.clone();
+            self.set_status(
+                DisplayStateKind::WebViewError,
+                "WebView2 gagal dipulihkan (klik Reload di tray)".to_string(),
+                mon_label,
+                adapter,
+                Some(
+                    "WebView2 mengalami crash berulang. Coba klik 'Reload Halaman Antrian' di System Tray atau cek driver VGA."
+                        .to_string(),
+                ),
+            );
+            return;
+        }
+
+        self.webview_recovery_attempts += 1;
+        let attempt = self.webview_recovery_attempts;
+        tracing::warn!(
+            "Memulihkan WebView2 (percobaan {attempt}/{MAX_WEBVIEW_RECOVERY_ATTEMPTS})..."
+        );
+
+        match self.display.recreate_after_crash() {
+            Ok(()) => {
+                tracing::info!("WebView2 berhasil dibuat ulang pada percobaan ke-{attempt}.");
+                self.is_reconnecting = false;
+                self.cancel_reconnect_timer();
+                if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
+                    if let Err(e) = self.display.navigate(&url) {
+                        tracing::warn!("Navigasi pasca-recovery gagal: {e:#}");
+                        self.schedule_reconnect(&url, 11);
+                    }
+                }
+            }
+            Err(e) => {
+                let backoff = compute_recovery_backoff_secs(
+                    self.config.retry_interval_secs,
+                    attempt.saturating_sub(1),
+                );
+                tracing::error!(
+                    "Recovery WebView2 percobaan ke-{attempt} gagal: {e:#}. Retry dalam {backoff} dtk."
+                );
+                self.is_reconnecting = true;
+                let mon_label = self.status.active_monitor_label.clone();
+                let adapter = self.status.active_adapter_name.clone();
+                self.set_status(
+                    DisplayStateKind::Reconnecting,
+                    format!(
+                        "Memulihkan WebView2 ({attempt}/{MAX_WEBVIEW_RECOVERY_ATTEMPTS}, {backoff} dtk)..."
+                    ),
+                    mon_label,
+                    adapter,
+                    Some(format!("Recovery WebView2 gagal: {e}")),
+                );
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_RECONNECT, backoff * 1000, None);
+                }
             }
         }
     }
@@ -346,7 +426,10 @@ impl HostState {
         match cmd {
             MENU_OPEN_SETTINGS => self.open_settings_window(),
             MENU_RELOAD => {
-                if self.display.is_visible() {
+                self.webview_recovery_attempts = 0;
+                if !self.display.has_webview() {
+                    self.attempt_webview_recovery();
+                } else if self.display.is_visible() {
                     let _ = self.display.reload();
                 } else {
                     self.sync_display_and_status(true);
@@ -398,7 +481,10 @@ impl HostState {
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
                 IpcCommand::ReloadDisplay => {
-                    if self.display.is_visible() {
+                    self.webview_recovery_attempts = 0;
+                    if !self.display.has_webview() {
+                        self.attempt_webview_recovery();
+                    } else if self.display.is_visible() {
                         let _ = self.display.reload();
                     } else {
                         self.sync_display_and_status(true);
@@ -432,7 +518,14 @@ impl HostState {
         }
     }
 
+    /// Shutdown aman bebas RefCell re-entrancy:
+    /// TIDAK memanggil `DestroyWindow(self.hwnd)` saat borrow masih aktif;
+    /// cukup `PostQuitMessage(0)` dan `DestroyWindow` dipanggil bersih setelah message loop keluar.
     fn shutdown_and_quit(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
         tracing::info!("Menghentikan Sigita Display Host...");
         self.cancel_reconnect_timer();
         unsafe {
@@ -449,7 +542,6 @@ impl HostState {
         self.display.shutdown();
         self.tray.remove();
         unsafe {
-            let _ = DestroyWindow(self.hwnd);
             PostQuitMessage(0);
         }
     }
@@ -533,6 +625,8 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         preview_on_primary: false,
         startup_ready: !need_startup_delay,
         is_reconnecting: false,
+        shutting_down: false,
+        webview_recovery_attempts: 0,
         tray,
         display,
         ipc_rx,
@@ -573,11 +667,13 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         }
     }
 
+    // Lepaskan state sebelum DestroyWindow agar 0% risiko RefCell re-entrancy!
     HOST_STATE.with(|slot| {
         *slot.borrow_mut() = None;
     });
 
     unsafe {
+        let _ = DestroyWindow(hwnd);
         CoUninitialize();
     }
 
@@ -590,8 +686,47 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Khusus klik kanan/kiri Tray: lepaskan RefCell borrow SEBELUM TrackPopupMenuEx (nested message loop)!
+    if msg == WM_TRAY_CALLBACK {
+        let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+        if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONUP {
+            let snapshot = HOST_STATE.with(|slot| {
+                let Ok(borrow) = slot.try_borrow() else {
+                    return None;
+                };
+                borrow.as_ref().map(|s| {
+                    (
+                        format!("Status: {}", s.status.status_text),
+                        s.config.display_enabled,
+                        s.preview_on_primary,
+                    )
+                })
+            });
+
+            if let Some((status_line, display_enabled, preview_on_primary)) = snapshot {
+                if let Some(cmd) = show_context_menu_for_hwnd(
+                    hwnd,
+                    &status_line,
+                    display_enabled,
+                    preview_on_primary,
+                ) {
+                    HOST_STATE.with(|slot| {
+                        if let Ok(mut borrow) = slot.try_borrow_mut() {
+                            if let Some(state) = borrow.as_mut() {
+                                state.handle_tray_menu_cmd(cmd);
+                            }
+                        }
+                    });
+                }
+            }
+            return LRESULT(0);
+        }
+    }
+
     HOST_STATE.with(|slot| {
-        let mut borrow = slot.borrow_mut();
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
         let Some(state) = borrow.as_mut() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
@@ -605,21 +740,8 @@ unsafe extern "system" fn host_wnd_proc(
         match msg {
             WM_TRAY_CALLBACK => {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
-                match mouse_msg {
-                    WM_LBUTTONDBLCLK => {
-                        state.open_settings_window();
-                    }
-                    WM_RBUTTONUP | WM_LBUTTONUP => {
-                        let status_line = format!("Status: {}", state.status.status_text);
-                        if let Some(cmd) = state.tray.show_context_menu(
-                            &status_line,
-                            state.config.display_enabled,
-                            state.preview_on_primary,
-                        ) {
-                            state.handle_tray_menu_cmd(cmd);
-                        }
-                    }
-                    _ => {}
+                if mouse_msg == WM_LBUTTONDBLCLK {
+                    state.open_settings_window();
                 }
                 LRESULT(0)
             }
@@ -649,6 +771,7 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     TIMER_DISPLAY_DEBOUNCE => {
                         let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_DEBOUNCE);
+                        state.webview_recovery_attempts = 0;
                         state.sync_display_and_status(false);
                     }
                     TIMER_TOPOLOGY_POLL => {
@@ -665,7 +788,12 @@ unsafe extern "system" fn host_wnd_proc(
                     TIMER_RECONNECT => {
                         let _ = KillTimer(Some(hwnd), TIMER_RECONNECT);
                         if state.is_reconnecting {
-                            if let Ok(url) = normalize_and_validate_url(&state.config.queue_url) {
+                            if !state.display.has_webview() {
+                                // WebView2 sebelumnya gagal dibuat ulang -> coba recovery ulang dengan backoff!
+                                state.attempt_webview_recovery();
+                            } else if let Ok(url) =
+                                normalize_and_validate_url(&state.config.queue_url)
+                            {
                                 tracing::info!("Mencoba menghubungkan ulang ke {url}...");
                                 if let Err(e) = state.display.navigate(&url) {
                                     tracing::warn!("Retry navigasi gagal: {e:#}");
@@ -685,4 +813,19 @@ unsafe extern "system" fn host_wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview_recovery_backoff_grows_and_caps_at_60s() {
+        assert_eq!(compute_recovery_backoff_secs(5, 0), 5);
+        assert_eq!(compute_recovery_backoff_secs(5, 1), 10);
+        assert_eq!(compute_recovery_backoff_secs(5, 2), 20);
+        assert_eq!(compute_recovery_backoff_secs(5, 3), 40);
+        assert_eq!(compute_recovery_backoff_secs(5, 4), 60);
+        assert_eq!(compute_recovery_backoff_secs(5, 10), 60);
+    }
 }

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -91,6 +92,9 @@ pub struct AppConfig {
     pub display_enabled: bool,
     /// Opsional: path kustom ke chrome.exe / msedge.exe / chromium.exe (kosong = deteksi otomatis).
     pub browser_path: Option<String>,
+    /// Menjaga field tambahan masa depan tetap utuh lintas engine.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for AppConfig {
@@ -107,6 +111,7 @@ impl Default for AppConfig {
             retry_interval_secs: 5,
             display_enabled: true,
             browser_path: None,
+            extra: BTreeMap::new(),
         }
     }
 }
