@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
@@ -48,6 +48,7 @@ pub struct NavEventInfo {
     pub success: bool,
     pub error_status: i32,
     pub is_status_page: bool,
+    pub generation: u64,
 }
 
 /// Mengaktifkan atau menonaktifkan pencegahan sleep/screensaver Windows saat display antrian aktif.
@@ -70,6 +71,8 @@ pub struct DisplayWindow {
     webview: Option<ICoreWebView2>,
     current_url: String,
     showing_status_page: Rc<RefCell<bool>>,
+    nav_generation: Rc<Cell<u64>>,
+    active_nav_generation: Option<u64>,
     last_nav_info: Rc<RefCell<Option<NavEventInfo>>>,
     is_visible: bool,
     last_target_monitor: Option<MonitorInfo>,
@@ -126,6 +129,8 @@ impl DisplayWindow {
             webview: None,
             current_url: String::new(),
             showing_status_page: Rc::new(RefCell::new(false)),
+            nav_generation: Rc::new(Cell::new(0)),
+            active_nav_generation: None,
             last_nav_info: Rc::new(RefCell::new(None)),
             is_visible: false,
             last_target_monitor: None,
@@ -157,6 +162,10 @@ impl DisplayWindow {
 
     pub fn has_webview(&self) -> bool {
         self.webview.is_some()
+    }
+
+    pub fn active_nav_generation(&self) -> Option<u64> {
+        self.active_nav_generation
     }
 
     /// Membuat atau membuat ulang instance WebView2 (berguna saat boot maupun recovery GPU/crash).
@@ -246,6 +255,7 @@ impl DisplayWindow {
         // Pasang event NavigationCompleted untuk deteksi server LAN belum siap / auto-reconnect
         let host_hwnd_nav = self.host_hwnd;
         let showing_status_nav = self.showing_status_page.clone();
+        let nav_gen_cb = self.nav_generation.clone();
         let last_nav_info = self.last_nav_info.clone();
         let nav_handler = NavigationCompletedEventHandler::create(Box::new(
             move |_webview, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
@@ -265,10 +275,12 @@ impl DisplayWindow {
                     }
 
                     let is_status_page = *showing_status_nav.borrow();
+                    let generation = nav_gen_cb.get();
                     *last_nav_info.borrow_mut() = Some(NavEventInfo {
                         success: is_success.as_bool(),
                         error_status: web_err.0,
                         is_status_page,
+                        generation,
                     });
 
                     unsafe {
@@ -374,6 +386,18 @@ impl DisplayWindow {
     }
 
     pub fn hide(&mut self) {
+        // Batalkan generasi navigasi in-flight agar callback WebView2 lama tidak menimpa status setelah hide!
+        let next_gen = self.nav_generation.get().wrapping_add(1);
+        self.nav_generation.set(next_gen);
+        self.active_nav_generation = None;
+        *self.last_nav_info.borrow_mut() = None;
+
+        if let Some(ref webview) = self.webview {
+            unsafe {
+                let _ = webview.Stop();
+            }
+        }
+
         if self.is_visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -392,6 +416,11 @@ impl DisplayWindow {
         let Some(ref webview) = self.webview else {
             return Err(anyhow!("WebView2 belum siap"));
         };
+        let next_gen = self.nav_generation.get().wrapping_add(1);
+        self.nav_generation.set(next_gen);
+        self.active_nav_generation = Some(next_gen);
+        *self.last_nav_info.borrow_mut() = None;
+
         self.current_url = url.to_string();
         *self.showing_status_page.borrow_mut() = false;
         let url_w = to_wide_null(url);

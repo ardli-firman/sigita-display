@@ -47,6 +47,17 @@ const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
 const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
 
+/// Memastikan callback `NavigationCompleted` masih valid dan belum kadaluarsa
+/// (misalnya ketika Preview ditutup atau monitor kedua dilepas saat halaman masih dimuat).
+pub fn should_accept_nav_result(
+    display_visible: bool,
+    has_active_monitor: bool,
+    event_generation: u64,
+    active_generation: Option<u64>,
+) -> bool {
+    display_visible && has_active_monitor && active_generation == Some(event_generation)
+}
+
 /// Menghitung jeda backoff bertahap untuk recovery WebView2 setelah crash (maksimal 60 detik).
 pub fn compute_recovery_backoff_secs(base_secs: u32, attempt: u32) -> u32 {
     let base = base_secs.clamp(2, 30);
@@ -320,29 +331,47 @@ impl HostState {
             return;
         }
 
+        // Validasi ulang: abaikan callback navigasi lama jika display sudah disembunyikan,
+        // preview dimatikan, atau monitor target sudah terlepas saat halaman masih dimuat!
+        let current_target =
+            resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary);
+        if !should_accept_nav_result(
+            self.display.is_visible(),
+            current_target.is_some(),
+            info.generation,
+            self.display.active_nav_generation(),
+        ) {
+            tracing::info!(
+                "Mengabaikan callback navigasi lama (gen={}, active_gen={:?}, visible={}).",
+                info.generation,
+                self.display.active_nav_generation(),
+                self.display.is_visible()
+            );
+            self.navigation_pending = false;
+            return;
+        }
+
+        let target_mon = current_target.unwrap();
         self.navigation_pending = false;
 
         if info.success {
             self.is_reconnecting = false;
             self.webview_recovery_attempts = 0;
             self.cancel_reconnect_timer();
-            let mon_label = self.status.active_monitor_label.clone();
-            let adapter = self.status.active_adapter_name.clone();
+            let mon_label = target_mon.short_label();
+            let adapter = format!("{} ({})", target_mon.adapter_name, target_mon.connector);
             let (kind, text) = if self.preview_on_primary {
                 (
                     DisplayStateKind::PreviewPrimary,
-                    format!(
-                        "Preview aktif di {}",
-                        mon_label.as_deref().unwrap_or("Layar Utama")
-                    ),
+                    format!("Preview aktif di {mon_label}"),
                 )
             } else {
                 (
                     DisplayStateKind::Active,
-                    format!("Aktif di {}", mon_label.as_deref().unwrap_or("Layar Kedua")),
+                    format!("Aktif di {mon_label}"),
                 )
             };
-            self.set_status(kind, text, mon_label, adapter, None);
+            self.set_status(kind, text, Some(mon_label), Some(adapter), None);
         } else if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
             tracing::warn!(
                 "Navigasi ke '{}' gagal (kode WebError={}), menjadwalkan auto-reconnect...",
@@ -904,5 +933,17 @@ mod tests {
         assert_eq!(compute_recovery_backoff_secs(5, 3), 40);
         assert_eq!(compute_recovery_backoff_secs(5, 4), 60);
         assert_eq!(compute_recovery_backoff_secs(5, 10), 60);
+    }
+
+    #[test]
+    fn stale_navigation_callbacks_are_rejected_after_hide_or_monitor_unplug() {
+        // 1. Preview ditutup saat loading -> display tidak visible & active_gen None -> ditolak!
+        assert!(!should_accept_nav_result(false, false, 1, None));
+        // 2. Monitor kedua dicabut saat navigasi -> tidak ada monitor aktif -> ditolak!
+        assert!(!should_accept_nav_result(true, false, 2, Some(2)));
+        // 3. Navigasi lama (gen 1) kalah oleh navigasi baru (gen 2) -> ditolak!
+        assert!(!should_accept_nav_result(true, true, 1, Some(2)));
+        // 4. Navigasi aktif yang cocok & monitor valid -> diterima!
+        assert!(should_accept_nav_result(true, true, 2, Some(2)));
     }
 }
