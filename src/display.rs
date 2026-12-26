@@ -508,6 +508,9 @@ impl DisplayWindow {
         }
     }
 
+    /// Membuat ulang instance WebView2 setelah crash atau kegagalan inisialisasi awal.
+    /// Sengaja TIDAK memanggil `navigate()` di sini agar pemanggil (`HostState::sync_display_and_status`)
+    /// memastikan window ditampilkan di monitor target lalu menavigasi tepat 1 kali.
     pub fn recreate_after_crash(&mut self) -> Result<()> {
         if let Some(ctrl) = self.controller.take() {
             unsafe {
@@ -515,14 +518,11 @@ impl DisplayWindow {
             }
         }
         self.webview = None;
+        self.current_url.clear();
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
         }
         self.init_webview2()?;
-        if !self.current_url.is_empty() {
-            let url = self.current_url.clone();
-            self.navigate(&url)?;
-        }
         Ok(())
     }
 

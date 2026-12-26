@@ -1,127 +1,162 @@
+use std::ffi::c_void;
 use std::io::{Read, Write};
+use std::mem::{size_of, transmute};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::ptr::{null, null_mut};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::autostart::to_wide_null;
 use crate::config::parse_host_port;
 
 pub const WM_APP_HEALTH_UPDATE: u32 = 0x8000 + 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthResult {
+    /// Pemeriksaan awal sedang berjalan di background thread (tidak memblokir UI thread!).
+    Checking,
     Healthy,
     Unhealthy(String),
 }
 
-#[derive(Debug, Clone)]
 struct SharedHealthState {
     target_url: Option<String>,
     interval_secs: u32,
     stop: bool,
+    generation: u64,
     last_result: HealthResult,
     consecutive_failures: u32,
 }
 
-/// Background health monitor non-blocking untuk Legacy Engine.
-/// Memantau koneksi LAN & respons HTTP (< 500) saat browser sedang aktif sehingga
-/// jika kabel LAN dicabut, server restart, atau server error HTTP 500, display langsung
-/// masuk mode Reconnecting dan pulih otomatis begitu server kembali normal.
+/// 100% Non-Blocking Background Health Monitor untuk Legacy Engine.
+/// - ZERO network I/O di Win32 UI thread (tray & settings selalu responsif walau LAN/DNS bermasalah!).
+/// - Menggunakan Condvar agar perubahan target / reload langsung memicu probe instan.
+/// - Memvalidasi status HTTP (< 400) untuk `http://` maupun `https://` (via dynamic WinHTTP).
 pub struct HealthMonitor {
-    shared: Arc<Mutex<SharedHealthState>>,
+    shared: Arc<(Mutex<SharedHealthState>, Condvar)>,
 }
 
 impl HealthMonitor {
     pub fn start(host_hwnd: HWND) -> Self {
-        let shared = Arc::new(Mutex::new(SharedHealthState {
-            target_url: None,
-            interval_secs: 5,
-            stop: false,
-            last_result: HealthResult::Healthy,
-            consecutive_failures: 0,
-        }));
+        let shared = Arc::new((
+            Mutex::new(SharedHealthState {
+                target_url: None,
+                interval_secs: 5,
+                stop: false,
+                generation: 0,
+                last_result: HealthResult::Checking,
+                consecutive_failures: 0,
+            }),
+            Condvar::new(),
+        ));
 
         let worker_shared = Arc::clone(&shared);
         let _ = thread::Builder::new()
             .name("sigita-legacy-health".to_string())
-            .spawn(move || loop {
-                let (url_opt, interval_secs, should_stop) = {
-                    let st = worker_shared.lock().unwrap();
-                    (st.target_url.clone(), st.interval_secs.clamp(2, 60), st.stop)
-                };
-
-                if should_stop {
-                    break;
-                }
-
-                if let Some(url) = url_opt {
-                    let res = check_url_health(&url);
-                    let notify = {
-                        let mut st = worker_shared.lock().unwrap();
-                        if st.target_url.as_deref() != Some(url.as_str()) {
-                            false
-                        } else {
-                            let prev_unhealthy = matches!(st.last_result, HealthResult::Unhealthy(_));
-                            match res {
-                                HealthResult::Healthy => {
-                                    st.consecutive_failures = 0;
-                                    st.last_result = HealthResult::Healthy;
-                                    prev_unhealthy
-                                }
-                                HealthResult::Unhealthy(reason) => {
-                                    st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                                    // Butuh 2 gagal berturut-turut saat aktif agar tidak false-positive blip 1 detik
-                                    if st.consecutive_failures >= 2 || prev_unhealthy {
-                                        let changed = !prev_unhealthy;
-                                        st.last_result = HealthResult::Unhealthy(reason);
-                                        changed
-                                    } else {
-                                        false
-                                    }
-                                }
-                            }
+            .spawn(move || {
+                let (ref lock, ref cvar) = *worker_shared;
+                loop {
+                    let (url_opt, interval_secs, gen_before, should_stop) = {
+                        let mut st = lock.lock().unwrap();
+                        while st.target_url.is_none() && !st.stop {
+                            st = cvar.wait(st).unwrap();
                         }
+                        (
+                            st.target_url.clone(),
+                            st.interval_secs.clamp(2, 60),
+                            st.generation,
+                            st.stop,
+                        )
                     };
 
-                    if notify && host_hwnd != 0 {
-                        unsafe {
-                            PostMessageW(host_hwnd, WM_APP_HEALTH_UPDATE, 0, 0);
+                    if should_stop {
+                        break;
+                    }
+
+                    if let Some(url) = url_opt {
+                        let probe_res = check_url_health(&url);
+                        let notify = {
+                            let mut st = lock.lock().unwrap();
+                            if st.stop || st.generation != gen_before {
+                                false
+                            } else {
+                                let prev = st.last_result.clone();
+                                match probe_res {
+                                    HealthResult::Healthy => {
+                                        st.consecutive_failures = 0;
+                                        st.last_result = HealthResult::Healthy;
+                                        prev != HealthResult::Healthy
+                                    }
+                                    HealthResult::Unhealthy(reason) => {
+                                        st.consecutive_failures =
+                                            st.consecutive_failures.saturating_add(1);
+                                        // Saat awal Checking -> langsung lapor Unhealthy;
+                                        // Saat sedang Healthy -> butuh 2x gagal berturut-turut agar kebal blip 1 dtk.
+                                        let threshold_met = prev == HealthResult::Checking
+                                            || matches!(prev, HealthResult::Unhealthy(_))
+                                            || st.consecutive_failures >= 2;
+                                        if threshold_met {
+                                            let next = HealthResult::Unhealthy(reason);
+                                            let changed = prev != next;
+                                            st.last_result = next;
+                                            changed
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    HealthResult::Checking => false,
+                                }
+                            }
+                        };
+
+                        if notify && host_hwnd != 0 {
+                            unsafe {
+                                PostMessageW(host_hwnd, WM_APP_HEALTH_UPDATE, 0, 0);
+                            }
                         }
                     }
-                }
 
-                // Tidur bertahap per 500ms agar cepat merespons stop/update target
-                let sleep_ticks = (interval_secs as usize) * 2;
-                for _ in 0..sleep_ticks {
-                    if worker_shared.lock().unwrap().stop {
-                        return;
+                    // Tunggu interval berikutnya, atau langsung bangun jika target berubah / stop
+                    let st = lock.lock().unwrap();
+                    if !st.stop && st.generation == gen_before {
+                        let _ = cvar
+                            .wait_timeout(st, Duration::from_secs(interval_secs as u64))
+                            .unwrap();
                     }
-                    thread::sleep(Duration::from_millis(500));
                 }
             });
 
         Self { shared }
     }
 
-    pub fn set_target(&self, url: Option<String>, interval_secs: u32) {
-        let mut st = self.shared.lock().unwrap();
-        if st.target_url != url {
+    pub fn set_target(&self, url: Option<String>, interval_secs: u32, force_recheck: bool) {
+        let (ref lock, ref cvar) = *self.shared;
+        let mut st = lock.lock().unwrap();
+        let changed = st.target_url != url || force_recheck;
+        st.interval_secs = interval_secs.clamp(2, 60);
+        if changed {
             st.target_url = url;
             st.consecutive_failures = 0;
-            st.last_result = HealthResult::Healthy;
+            st.last_result = HealthResult::Checking;
+            st.generation = st.generation.wrapping_add(1);
+            cvar.notify_all();
         }
-        st.interval_secs = interval_secs.clamp(2, 60);
     }
 
     pub fn current_result(&self) -> HealthResult {
-        self.shared.lock().unwrap().last_result.clone()
+        self.shared.0.lock().unwrap().last_result.clone()
     }
 
     pub fn stop(&self) {
-        self.shared.lock().unwrap().stop = true;
+        let (ref lock, ref cvar) = *self.shared;
+        let mut st = lock.lock().unwrap();
+        st.stop = true;
+        cvar.notify_all();
     }
 }
 
@@ -131,12 +166,18 @@ impl Drop for HealthMonitor {
     }
 }
 
-/// Mengecek konektivitas server antrian lokal:
-/// - Untuk `http://`: melakukan TCP connect + HTTP `GET` ringan dan memvalidasi status `< 500`.
-/// - Untuk `https://`: melakukan TCP connect probe (mengindari masalah TLS/self-signed lokal di Win7).
+/// Mengecek kesehatan server antrian lokal (dijalankan HANYA dari background thread!):
+/// - `http://`: TCP connect + HTTP `GET` + validasi status HTTP `< 400` (404/500/503/respons rusak = Unhealthy).
+/// - `https://`: validasi status HTTP `< 400` via dynamic `winhttp.dll` (fallback TCP bila WinHTTP tak tersedia).
 pub fn check_url_health(valid_url: &str) -> HealthResult {
+    if valid_url.starts_with("https://") {
+        if let Some(res) = check_https_via_winhttp(valid_url) {
+            return res;
+        }
+    }
+
     let Some((host, port)) = parse_host_port(valid_url) else {
-        return HealthResult::Healthy;
+        return HealthResult::Unhealthy("Format URL tidak valid".to_string());
     };
 
     let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
@@ -152,7 +193,9 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
     }
 
     let Some(mut stream) = stream_opt else {
-        return HealthResult::Unhealthy(format!("Server {host}:{port} tidak merespons (koneksi terputus)"));
+        return HealthResult::Unhealthy(format!(
+            "Server {host}:{port} tidak merespons (koneksi terputus)"
+        ));
     };
 
     if valid_url.starts_with("https://") {
@@ -173,7 +216,9 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
     );
 
     if stream.write_all(req.as_bytes()).is_err() {
-        return HealthResult::Unhealthy("Koneksi ke server terputus saat mengirim permintaan".to_string());
+        return HealthResult::Unhealthy(
+            "Koneksi ke server terputus saat mengirim permintaan".to_string(),
+        );
     }
 
     let mut buf = [0u8; 256];
@@ -181,15 +226,191 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
         Ok(0) => HealthResult::Unhealthy("Server menutup koneksi tanpa respons".to_string()),
         Ok(n) => {
             let head = String::from_utf8_lossy(&buf[..n]);
-            match parse_http_status_code(&head) {
-                Some(code) if code >= 500 => {
-                    HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {code}"))
-                }
-                Some(_) => HealthResult::Healthy,
-                None => HealthResult::Healthy, // Non-standard local server still answered bytes
-            }
+            evaluate_http_response_head(&head)
         }
         Err(_) => HealthResult::Unhealthy("Waktu respons server habis (Timeout)".to_string()),
+    }
+}
+
+/// Evaluasi ketat baris status HTTP:
+/// - Respons bukan HTTP valid -> Unhealthy!
+/// - Status >= 400 (404, 500, 502, 503, dll) -> Unhealthy!
+/// - Status 100..399 -> Healthy!
+pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
+    match parse_http_status_code(response_head) {
+        Some(code) if code >= 400 => {
+            HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {code}"))
+        }
+        Some(code) if code >= 100 => HealthResult::Healthy,
+        _ => HealthResult::Unhealthy("Respons server bukan HTTP yang valid".to_string()),
+    }
+}
+
+/// Probe HTTPS status code menggunakan `winhttp.dll` yang dimuat dinamis (nol static import Win7).
+fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0800;
+    const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x2000;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    let (host, port) = parse_host_port(valid_url)?;
+    let path = extract_http_path(valid_url);
+
+    unsafe {
+        let dll = to_wide_null("winhttp.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod == 0 {
+            return None;
+        }
+
+        macro_rules! load_sym {
+            ($name:expr, $ty:ty) => {{
+                match GetProcAddress(hmod, $name.as_ptr()) {
+                    Some(p) => transmute::<_, $ty>(p),
+                    None => {
+                        FreeLibrary(hmod);
+                        return None;
+                    }
+                }
+            }};
+        }
+
+        let open = load_sym!(
+            b"WinHttpOpen\0",
+            unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void
+        );
+        let set_option = load_sym!(
+            b"WinHttpSetOption\0",
+            unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32
+        );
+        let set_timeouts = load_sym!(
+            b"WinHttpSetTimeouts\0",
+            unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32) -> i32
+        );
+        let connect = load_sym!(
+            b"WinHttpConnect\0",
+            unsafe extern "system" fn(*mut c_void, *const u16, u16, u32) -> *mut c_void
+        );
+        let open_req = load_sym!(
+            b"WinHttpOpenRequest\0",
+            unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const u16,
+                *const *const u16,
+                u32,
+            ) -> *mut c_void
+        );
+        let send_req = load_sym!(
+            b"WinHttpSendRequest\0",
+            unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut c_void, u32, u32, usize) -> i32
+        );
+        let recv_resp = load_sym!(
+            b"WinHttpReceiveResponse\0",
+            unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32
+        );
+        let query_hdr = load_sym!(
+            b"WinHttpQueryHeaders\0",
+            unsafe extern "system" fn(*mut c_void, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32
+        );
+        let close_h = load_sym!(
+            b"WinHttpCloseHandle\0",
+            unsafe extern "system" fn(*mut c_void) -> i32
+        );
+
+        let ua = to_wide_null("Sigita-Display-Health/1.0");
+        let session = open(ua.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0);
+        if session.is_null() {
+            FreeLibrary(hmod);
+            return None;
+        }
+
+        let tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        if set_option(
+            session,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            &tls as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        ) == 0
+        {
+            let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            let _ = set_option(
+                session,
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                &tls12 as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
+        let _ = set_timeouts(session, 2000, 2000, 2000, 2500);
+
+        let host_w = to_wide_null(&host);
+        let conn = connect(session, host_w.as_ptr(), port, 0);
+        if conn.is_null() {
+            close_h(session);
+            FreeLibrary(hmod);
+            return Some(HealthResult::Unhealthy(format!("Gagal terhubung ke {host}:{port}")));
+        }
+
+        let method_w = to_wide_null("GET");
+        let path_w = to_wide_null(path);
+        let req = open_req(
+            conn,
+            method_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            close_h(conn);
+            close_h(session);
+            FreeLibrary(hmod);
+            return None;
+        }
+
+        let result = if send_req(req, null(), 0, null_mut(), 0, 0, 0) != 0
+            && recv_resp(req, null_mut()) != 0
+        {
+            let mut status_code: u32 = 0;
+            let mut len = size_of::<u32>() as u32;
+            if query_hdr(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                &mut status_code as *mut u32 as *mut c_void,
+                &mut len,
+                null_mut(),
+            ) != 0
+            {
+                if status_code >= 400 {
+                    Some(HealthResult::Unhealthy(format!(
+                        "Server HTTPS mengembalikan error HTTP {status_code}"
+                    )))
+                } else {
+                    Some(HealthResult::Healthy)
+                }
+            } else {
+                Some(HealthResult::Unhealthy(
+                    "Respons HTTPS tidak memiliki status code valid".to_string(),
+                ))
+            }
+        } else {
+            Some(HealthResult::Unhealthy(format!(
+                "Server HTTPS {host}:{port} tidak merespons"
+            )))
+        };
+
+        close_h(req);
+        close_h(conn);
+        close_h(session);
+        FreeLibrary(hmod);
+        result
     }
 }
 
@@ -218,16 +439,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_http_status_codes_correctly() {
-        assert_eq!(parse_http_status_code("HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(parse_http_status_code("HTTP/1.1 500 Internal Server Error\r\n"), Some(500));
-        assert_eq!(parse_http_status_code("HTTP/1.0 503 Service Unavailable\r\n"), Some(503));
-        assert_eq!(parse_http_status_code("GARBAGE"), None);
+    fn evaluates_http_status_codes_strictly() {
+        assert_eq!(
+            evaluate_http_response_head("HTTP/1.1 200 OK\r\n"),
+            HealthResult::Healthy
+        );
+        assert_eq!(
+            evaluate_http_response_head("HTTP/1.1 302 Found\r\n"),
+            HealthResult::Healthy
+        );
+        assert!(matches!(
+            evaluate_http_response_head("HTTP/1.1 404 Not Found\r\n"),
+            HealthResult::Unhealthy(_)
+        ));
+        assert!(matches!(
+            evaluate_http_response_head("HTTP/1.1 500 Internal Server Error\r\n"),
+            HealthResult::Unhealthy(_)
+        ));
+        assert!(matches!(
+            evaluate_http_response_head("HTTP/1.0 503 Service Unavailable\r\n"),
+            HealthResult::Unhealthy(_)
+        ));
+        assert!(matches!(
+            evaluate_http_response_head("CORRUPTED NON-HTTP PAYLOAD"),
+            HealthResult::Unhealthy(_)
+        ));
     }
 
     #[test]
     fn extracts_http_path_correctly() {
-        assert_eq!(extract_http_path("http://192.168.1.10:8080/antrian/loket1"), "/antrian/loket1");
+        assert_eq!(
+            extract_http_path("http://192.168.1.10:8080/antrian/loket1"),
+            "/antrian/loket1"
+        );
         assert_eq!(extract_http_path("http://192.168.1.10:8080"), "/");
     }
 }

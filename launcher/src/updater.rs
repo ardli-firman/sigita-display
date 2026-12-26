@@ -8,7 +8,10 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, WHITE_BRUSH};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -906,17 +909,23 @@ fn run_check_and_stage_flow() -> Result<(), String> {
         return Ok(());
     }
 
-    // 1. Ambil SHA-256 resmi dari asset .sha256 (jika tersedia)
-    let expected_sha256 = if let Some(ref sha_url) = release.sha256_url {
-        let (st, sha_body) = http.http_get_string(sha_url, "")?;
-        if (200..300).contains(&st) {
-            parse_sha256_text(&sha_body)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // 1. WAJIB ambil & validasi SHA-256 resmi dari asset .sha256 SEBELUM mengunduh .exe!
+    let sha_url = release.sha256_url.as_deref().ok_or_else(|| {
+        format!(
+            "Rilis {} tidak menyertakan file checksum resmi (sigita-display.exe.sha256). Update dibatalkan demi keamanan.",
+            release.tag
+        )
+    })?;
+    let (sha_status, sha_body) = http.http_get_string(sha_url, "")?;
+    if !(200..300).contains(&sha_status) {
+        return Err(format!(
+            "Gagal mengunduh file checksum SHA-256 resmi (HTTP {sha_status}). Update dibatalkan."
+        ));
+    }
+    let expected_sha256 = parse_sha256_text(&sha_body).ok_or_else(|| {
+        "Format file checksum SHA-256 resmi tidak valid. Update dibatalkan demi keamanan."
+            .to_string()
+    })?;
 
     // 2. Unduh ke folder staging %LOCALAPPDATA%\sigita-display\updates\
     let updates_dir = local_data_dir().join("updates");
@@ -1000,13 +1009,11 @@ fn run_check_and_stage_flow() -> Result<(), String> {
     }
 
     let actual_sha = hasher.finalize_hex();
-    if let Some(ref exp_sha) = expected_sha256 {
-        if &actual_sha != exp_sha {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "Verifikasi SHA-256 GAGAL! File mungkin rusak saat diunduh.\n\nEkspektasi: {exp_sha}\nHasil: {actual_sha}\n\nAplikasi lama tidak disentuh."
-            ));
-        }
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "Verifikasi SHA-256 GAGAL! File mungkin rusak saat diunduh.\n\nEkspektasi: {expected_sha256}\nHasil: {actual_sha}\n\nAplikasi lama tidak disentuh."
+        ));
     }
 
     let _ = fs::remove_file(&staged_path);
@@ -1038,12 +1045,36 @@ fn run_check_and_stage_flow() -> Result<(), String> {
     Ok(())
 }
 
+/// Membersihkan sisa file `.new` / `.bak` dari update sebelumnya pada startup normal.
+pub fn cleanup_stale_update_artifacts(current_exe: &Path) {
+    let new_path = sibling_with_suffix(current_exe, ".new");
+    let bak_path = sibling_with_suffix(current_exe, ".bak");
+    let _ = fs::remove_file(new_path);
+    let _ = fs::remove_file(bak_path);
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 /// Dijalankan oleh binary BARU (dari folder staging) untuk mengganti `target_exe` secara atomik
-/// dengan backup `.bak` + ROLLBACK OTOMATIS jika terjadi error!
+/// pada volume yang sama (`ReplaceFileW`), mempertahankan `.bak` sampai Host baru TERKONFIRMASI hidup,
+/// dan melakukan ROLLBACK OTOMATIS jika gagal start!
 pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     let staged_self = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
+    };
+
+    let Some(exp_sha) = expected_sha256.filter(|s| s.len() == 64) else {
+        msg_box(
+            "Sigita Display — Update Dibatalkan",
+            "Parameter verifikasi SHA-256 tidak lengkap. Versi lama tetap dipertahankan.",
+            MB_OK | MB_ICONERROR,
+        );
+        return;
     };
 
     // 1. Minta Host daemon (Modern maupun Legacy) berhenti bersih
@@ -1057,93 +1088,166 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     }
     std::thread::sleep(Duration::from_millis(500));
 
-    // 2. Lakukan atomic swap dengan backup `.bak` + rollback otomatis
-    match atomic_swap_with_rollback(&staged_self, target_exe, expected_sha256) {
-        Ok(()) => {
-            // Bersihkan cache engine versi lama agar launcher mengekstrak engine versi baru
-            let _ = fs::remove_dir_all(engine_cache_dir());
-
-            // Jalankan ulang aplikasi versi terbaru di lokasi aslinya
-            let _ = Command::new(target_exe).spawn();
-
-            // Hapus file staging sementara secara bersih setelah kita keluar
-            let escaped = staged_self.to_string_lossy().replace('"', "");
-            let script =
-                format!("ping 127.0.0.1 -n 3 >nul & del /f /q \"{escaped}\" >nul 2>&1");
-            let _ = std::os::windows::process::CommandExt::creation_flags(
-                Command::new("cmd.exe").args(["/C", &script]),
-                0x0800_0000,
-            )
-            .spawn();
-        }
+    // 2. Lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi hidup!)
+    let bak_path = match atomic_replace_keep_backup(&staged_self, target_exe, exp_sha) {
+        Ok(bak) => bak,
         Err(err) => {
-            // Rollback sudah dilakukan -> hidupkan ulang versi lama agar display antrian tidak mati!
             let _ = Command::new(target_exe).spawn();
             msg_box(
-                "Sigita Display — Update Dibatalkan (Rollback Aman)",
+                "Sigita Display — Update Dibatalkan (Aman)",
                 &format!(
-                    "Gagal mengganti file aplikasi: {err}\n\nVersi lama telah dikembalikan otomatis dan dijalankan ulang."
+                    "Gagal menyiapkan penggantian atomik: {err}\n\nVersi lama tetap utuh dan dijalankan ulang."
                 ),
                 MB_OK | MB_ICONERROR,
             );
+            return;
         }
+    };
+
+    // Bersihkan cache engine versi lama agar launcher mengekstrak engine versi baru
+    let _ = fs::remove_dir_all(engine_cache_dir());
+
+    // 3. Jalankan binary baru di lokasi asli & VERIFIKASI Host benar-benar berhasil hidup!
+    let launch_confirmed = match Command::new(target_exe).spawn() {
+        Ok(_) => wait_for_host_ready(Duration::from_secs(10)),
+        Err(_) => false,
+    };
+
+    if !launch_confirmed {
+        // ROLLBACK OTOMATIS dari .bak karena versi baru gagal start!
+        let _ = rollback_from_backup(target_exe, &bak_path);
+        let _ = fs::remove_dir_all(engine_cache_dir());
+        let _ = Command::new(target_exe).spawn();
+        msg_box(
+            "Sigita Display — Update Di-Rollback Otomatis",
+            "Versi baru gagal mengonfirmasi startup dalam batas waktu. Versi lama telah dikembalikan otomatis dari backup dan dijalankan ulang.",
+            MB_OK | MB_ICONERROR,
+        );
+        return;
     }
-}
 
-pub fn atomic_swap_with_rollback(
-    staged_new: &Path,
-    target_exe: &Path,
-    expected_sha256: Option<&str>,
-) -> Result<(), String> {
-    let mut bak_os = target_exe.as_os_str().to_os_string();
-    bak_os.push(".bak");
-    let bak_path = PathBuf::from(bak_os);
-
+    // 4. Host baru TERKONFIRMASI hidup -> hapus backup & jadwalkan pembersihan file staging
     let _ = fs::remove_file(&bak_path);
 
-    // Retry rename target -> .bak (jika proses launcher lama baru saja melepas handle)
-    let mut backed_up = false;
-    let mut last_err = String::new();
-    for _ in 0..12 {
-        match fs::rename(target_exe, &bak_path) {
-            Ok(()) => {
-                backed_up = true;
-                break;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                std::thread::sleep(Duration::from_millis(250));
-            }
+    let escaped = staged_self.to_string_lossy().replace('"', "");
+    let script = format!("ping 127.0.0.1 -n 3 >nul & del /f /q \"{escaped}\" >nul 2>&1");
+    let _ = std::os::windows::process::CommandExt::creation_flags(
+        Command::new("cmd.exe").args(["/C", &script]),
+        0x0800_0000,
+    )
+    .spawn();
+}
+
+fn wait_for_host_ready(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if is_host_running() {
+            return true;
         }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+/// Mengganti `target_exe` secara atomik pada volume yang sama (NTFS `ReplaceFileW`),
+/// memverifikasi SHA-256 SEBELUM swap, dan MEMPERTAHANKAN file backup `.bak` hingga pemanggil
+/// mengonfirmasi versi baru berhasil berjalan!
+pub fn atomic_replace_keep_backup(
+    staged_new: &Path,
+    target_exe: &Path,
+    expected_sha256: &str,
+) -> Result<PathBuf, String> {
+    let new_same_vol = sibling_with_suffix(target_exe, ".new");
+    let bak_path = sibling_with_suffix(target_exe, ".bak");
+
+    let _ = fs::remove_file(&new_same_vol);
+    let _ = fs::remove_file(&bak_path);
+
+    // 1. Salin ke file .new di folder/volume yang SAMA dengan target_exe + flush ke disk!
+    //    Jika komputer mati di tahap ini, target_exe asli 100% TIDAK TERSENTUH!
+    fs::copy(staged_new, &new_same_vol)
+        .map_err(|e| format!("Gagal menyalin file update ke folder target ({e})."))?;
+
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&new_same_vol) {
+        let _ = f.sync_all();
     }
 
-    if !backed_up {
+    // 2. Wajib verifikasi SHA-256 pada file .new SEBELUM menyentuh target_exe!
+    let actual_sha = sha256_file(&new_same_vol)?;
+    if actual_sha != expected_sha256 {
+        let _ = fs::remove_file(&new_same_vol);
+        return Err("Verifikasi SHA-256 pada file staging lokal gagal.".to_string());
+    }
+
+    // 3. Atomic swap pada volume yang sama menggunakan Windows ReplaceFileW (tersedia sejak Win2000/Win7!)
+    let target_w = to_wide_null(&target_exe.to_string_lossy());
+    let new_w = to_wide_null(&new_same_vol.to_string_lossy());
+    let bak_w = to_wide_null(&bak_path.to_string_lossy());
+
+    let mut swapped = false;
+    let mut last_err: u32 = 0;
+    for _ in 0..12 {
+        let ok = unsafe {
+            ReplaceFileW(
+                target_w.as_ptr(),
+                new_w.as_ptr(),
+                bak_w.as_ptr(),
+                REPLACEFILE_WRITE_THROUGH,
+                null(),
+                null(),
+            )
+        };
+        if ok != 0 {
+            swapped = true;
+            break;
+        }
+        last_err = unsafe { GetLastError() };
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    if !swapped {
+        let _ = fs::remove_file(&new_same_vol);
         return Err(format!(
-            "File target sedang terkunci atau tidak dapat ditulis ({last_err})."
+            "ReplaceFileW gagal (Windows error {last_err}); file mungkin sedang terkunci."
         ));
     }
 
-    // Copy staged_new -> target_exe
-    if let Err(e) = fs::copy(staged_new, target_exe) {
-        let _ = fs::remove_file(target_exe);
-        let _ = fs::rename(&bak_path, target_exe);
-        return Err(format!("Gagal menyalin file versi baru ({e})."));
+    Ok(bak_path)
+}
+
+/// Mengembalikan `bak_path` menjadi `target_exe` secara atomik jika versi baru gagal berjalan.
+pub fn rollback_from_backup(target_exe: &Path, bak_path: &Path) -> Result<(), String> {
+    if !bak_path.exists() {
+        return Err("File backup .bak tidak ditemukan.".to_string());
     }
 
-    // Verifikasi hasil salinan dengan SHA-256
-    if let Some(exp) = expected_sha256 {
-        match sha256_file(target_exe) {
-            Ok(actual) if actual == exp => {}
-            _ => {
-                let _ = fs::remove_file(target_exe);
-                let _ = fs::rename(&bak_path, target_exe);
-                return Err("Verifikasi SHA-256 pasca-salin gagal.".to_string());
-            }
+    let target_w = to_wide_null(&target_exe.to_string_lossy());
+    let bak_w = to_wide_null(&bak_path.to_string_lossy());
+    for _ in 0..12 {
+        let ok = unsafe {
+            ReplaceFileW(
+                target_w.as_ptr(),
+                bak_w.as_ptr(),
+                null(),
+                REPLACEFILE_WRITE_THROUGH,
+                null(),
+                null(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
 
-    let _ = fs::remove_file(&bak_path);
-    Ok(())
+    // Fallback rename jika target_exe hilang total
+    if !target_exe.exists() {
+        fs::rename(bak_path, target_exe)
+            .map_err(|e| format!("Gagal memulihkan backup via rename: {e}"))?;
+        return Ok(());
+    }
+
+    Err("Gagal memulihkan backup ke target_exe.".to_string())
 }
 
 #[cfg(test)]
@@ -1194,8 +1298,9 @@ mod tests {
     }
 
     #[test]
-    fn atomic_swap_replaces_and_rolls_back_on_bad_checksum() {
-        let tmp_dir = std::env::temp_dir().join(format!("sigita_swap_test_{}", std::process::id()));
+    fn atomic_replace_keeps_backup_and_rolls_back_cleanly() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_atomic_replace_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -1204,16 +1309,35 @@ mod tests {
         fs::write(&target, b"OLD_VERSION_BYTES").unwrap();
         fs::write(&staged, b"NEW_VERSION_BYTES").unwrap();
 
-        // 1. Bad checksum MUST fail AND roll back target to OLD_VERSION_BYTES
-        let bad = atomic_swap_with_rollback(&staged, &target, Some("0000000000000000000000000000000000000000000000000000000000000000"));
+        // 1. Checksum salah WAJIB ditolak sebelum menyentuh target!
+        let bad = atomic_replace_keep_backup(
+            &staged,
+            &target,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        );
         assert!(bad.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"OLD_VERSION_BYTES");
 
-        // 2. Valid checksum MUST swap cleanly
+        // 2. Checksum benar -> swap atomik + backup .bak tetap dipertahankan!
         let good_sha = sha256_file(&staged).unwrap();
-        assert!(atomic_swap_with_rollback(&staged, &target, Some(&good_sha)).is_ok());
+        let bak = atomic_replace_keep_backup(&staged, &target, &good_sha).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"NEW_VERSION_BYTES");
+        assert_eq!(fs::read(&bak).unwrap(), b"OLD_VERSION_BYTES");
+
+        // 3. Simulasi versi baru gagal start -> rollback mengembalikan OLD_VERSION_BYTES!
+        rollback_from_backup(&target, &bak).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"OLD_VERSION_BYTES");
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sha256_parser_rejects_invalid_or_empty() {
+        assert!(parse_sha256_text("").is_none());
+        assert!(parse_sha256_text("not-a-hash  sigita-display.exe").is_none());
+        assert_eq!(
+            parse_sha256_text("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  sigita-display.exe"),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string())
+        );
     }
 }

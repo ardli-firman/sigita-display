@@ -491,6 +491,10 @@ fn main() {
         return;
     }
 
+    if let Ok(self_exe) = std::env::current_exe() {
+        updater::cleanup_stale_update_artifacts(&self_exe);
+    }
+
     let probe = probe_system();
     let choice = if args.iter().any(|a| a == "--force-legacy") {
         EngineChoice::Legacy

@@ -29,7 +29,7 @@ use crate::config::{
     normalize_and_validate_url, AppConfig, DisplayStateKind, HOST_WND_CLASS, WM_APP_OPEN_SETTINGS,
     WM_APP_QUIT,
 };
-use crate::health::{check_url_health, HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
+use crate::health::{HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay::StatusBackdrop;
 use crate::settings_wnd::{
@@ -84,7 +84,7 @@ impl LegacyHost {
         self.last_topology_sig = topology_signature(&self.monitors);
 
         if !self.startup_ready {
-            self.health.set_target(None, self.config.retry_interval_secs);
+            self.health.set_target(None, self.config.retry_interval_secs, false);
             self.set_status(
                 DisplayStateKind::Connecting,
                 format!("Menunggu startup ({} dtk)...", self.config.startup_delay_secs),
@@ -94,7 +94,7 @@ impl LegacyHost {
 
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect();
-            self.health.set_target(None, self.config.retry_interval_secs);
+            self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -106,7 +106,7 @@ impl LegacyHost {
             Ok(u) => u,
             Err(_) => {
                 self.cancel_reconnect();
-                self.health.set_target(None, self.config.retry_interval_secs);
+                self.health.set_target(None, self.config.retry_interval_secs, false);
                 self.browser.stop();
                 self.backdrop.hide();
                 apply_prevent_sleep(false);
@@ -120,7 +120,7 @@ impl LegacyHost {
             resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary)
         else {
             self.cancel_reconnect();
-            self.health.set_target(None, self.config.retry_interval_secs);
+            self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -132,7 +132,7 @@ impl LegacyHost {
         };
 
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
-            self.health.set_target(None, self.config.retry_interval_secs);
+            self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.show(
                 &monitor,
@@ -149,25 +149,42 @@ impl LegacyHost {
         };
 
         apply_prevent_sleep(self.config.prevent_sleep);
-        self.health
-            .set_target(Some(valid_url.clone()), self.config.retry_interval_secs);
+        // 100% NON-BLOCKING: tidak pernah melakukan network I/O di UI thread!
+        // Background HealthMonitor langsung bangun via Condvar dan mengirim WM_APP_HEALTH_UPDATE.
+        self.health.set_target(
+            Some(valid_url.clone()),
+            self.config.retry_interval_secs,
+            force_restart && !self.browser.is_running(),
+        );
 
-        // Jika background health monitor melaporkan server/LAN sedang bermasalah saat aktif:
-        if let HealthResult::Unhealthy(reason) = self.health.current_result() {
-            self.enter_reconnecting_state(&monitor, &valid_url, &reason);
-            return;
+        match self.health.current_result() {
+            HealthResult::Checking => {
+                if !self.browser.is_running() {
+                    self.backdrop.show(
+                        &monitor,
+                        self.config.always_on_top,
+                        "Menghubungkan ke Server Antrian...",
+                        &valid_url,
+                        "Memeriksa koneksi jaringan lokal & status server antrian...",
+                    );
+                    self.set_status(
+                        DisplayStateKind::Connecting,
+                        "Memeriksa koneksi server lokal...".to_string(),
+                    );
+                }
+                return;
+            }
+            HealthResult::Unhealthy(reason) => {
+                self.enter_reconnecting_state(&monitor, &valid_url, &reason);
+                return;
+            }
+            HealthResult::Healthy => {}
         }
 
         let url_changed = self.browser.current_url() != valid_url;
         let running = self.browser.is_running();
 
         if force_restart || url_changed || !running {
-            // Cek kesehatan HTTP/TCP awal sebelum meluncurkan browser
-            if let HealthResult::Unhealthy(reason) = check_url_health(&valid_url) {
-                self.enter_reconnecting_state(&monitor, &valid_url, &reason);
-                return;
-            }
-
             self.cancel_reconnect();
             self.backdrop.hide();
             match self.browser.launch(

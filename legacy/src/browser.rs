@@ -1,11 +1,11 @@
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, HANDLE, HWND, LPARAM, RECT, STILL_ACTIVE,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -14,7 +14,10 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, OpenProcess, ResumeThread, TerminateProcess,
+    CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
@@ -22,6 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
+use crate::autostart::to_wide_null;
 use crate::config;
 use crate::monitor::MonitorInfo;
 
@@ -73,9 +77,6 @@ pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
 }
 
 /// Wrapper aman Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-/// Seluruh proses anak Chromium yang dijalankan Sigita berada di dalam Job ini sehingga:
-/// 1. Kita bisa memverifikasi kepemilikan HWND secara pasti (`IsProcessInJob`),
-/// 2. Saat berhenti/crash, HANYA proses milik Sigita yang dihentikan — 0% risiko menyentuh aplikasi petugas!
 pub struct ProcessJob {
     handle: HANDLE,
 }
@@ -108,11 +109,17 @@ impl ProcessJob {
         Ok(Self { handle })
     }
 
-    pub fn assign_process(&self, process_handle: HANDLE) -> bool {
-        unsafe { AssignProcessToJobObject(self.handle, process_handle) != 0 }
+    pub fn assign_process(&self, process_handle: HANDLE) -> Result<(), String> {
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let err = unsafe { GetLastError() };
+            Err(format!("AssignProcessToJobObject gagal (Windows error {err})."))
+        }
     }
 
-    /// Memverifikasi apakah sebuah PID benar-benar milik Job Object ini (tersedia sejak Windows Vista/7).
+    /// Memverifikasi apakah sebuah PID benar-benar berada dalam Job Object ini.
     pub fn contains_pid(&self, pid: u32) -> bool {
         if pid == 0 {
             return false;
@@ -150,9 +157,117 @@ impl Drop for ProcessJob {
     }
 }
 
+/// Menjalankan proses dalam keadaan `CREATE_SUSPENDED`, memasukkannya ke Job Object secara wajib,
+/// lalu memanggil `ResumeThread` sehingga 0% race window dan seluruh child process Chromium
+/// otomatis mewarisi Job Object sejak instruksi CPU pertama!
+fn spawn_process_in_job(
+    exe: &Path,
+    args: &[String],
+    job: &ProcessJob,
+) -> Result<(HANDLE, u32), String> {
+    let cmdline = build_windows_command_line(exe, args);
+    let mut cmd_w = to_wide_null(&cmdline);
+
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED,
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "CreateProcessW gagal untuk {} (Windows error {err}).",
+            exe.display()
+        ));
+    }
+
+    // WAJIB berhasil assign sebelum thread utama dijalankan!
+    if let Err(e) = job.assign_process(pi.hProcess) {
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        return Err(format!(
+            "Proses browser dibatalkan karena gagal masuk isolasi Job Object: {e}"
+        ));
+    }
+
+    let resumed = unsafe { ResumeThread(pi.hThread) };
+    unsafe {
+        CloseHandle(pi.hThread);
+    }
+    if resumed == u32::MAX {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hProcess);
+        }
+        return Err(format!("ResumeThread gagal (Windows error {err})."));
+    }
+
+    Ok((pi.hProcess, pi.dwProcessId))
+}
+
+fn quote_win_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_win_arg(&exe.to_string_lossy()));
+    for a in args {
+        parts.push(quote_win_arg(a));
+    }
+    parts.join(" ")
+}
+
 pub struct BrowserDisplay {
     job: Option<ProcessJob>,
-    child: Option<Child>,
+    process_handle: HANDLE,
+    process_pid: u32,
     browser_hwnd: HWND,
     active_url: String,
     active_browser: Option<PathBuf>,
@@ -164,7 +279,8 @@ impl BrowserDisplay {
     pub fn new() -> Self {
         Self {
             job: None,
-            child: None,
+            process_handle: 0,
+            process_pid: 0,
             browser_hwnd: 0,
             active_url: String::new(),
             active_browser: None,
@@ -175,25 +291,30 @@ impl BrowserDisplay {
 
     pub fn is_running(&mut self) -> bool {
         if self.browser_hwnd != 0 && unsafe { IsWindow(self.browser_hwnd) != 0 } {
-            // Pastikan HWND tersebut memang masih milik Job kita
             if self.hwnd_belongs_to_us(self.browser_hwnd) {
                 return true;
             }
             self.browser_hwnd = 0;
         }
-        if let Some(ref mut child) = self.child {
-            match child.try_wait() {
-                Ok(None) => return true,
-                _ => {
-                    self.child = None;
-                }
+
+        if self.process_handle != 0 {
+            let mut exit_code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) != 0 };
+            if ok && exit_code == STILL_ACTIVE as u32 {
+                return true;
             }
+            unsafe {
+                CloseHandle(self.process_handle);
+            }
+            self.process_handle = 0;
+            self.process_pid = 0;
         }
-        // Cek apakah ada jendela milik Job Object kita yang masih aktif (Chromium kadang respawn proses UI)
+
         if let Some(hwnd) = self.find_owned_browser_window() {
             self.browser_hwnd = hwnd;
             return true;
         }
+
         false
     }
 
@@ -214,40 +335,31 @@ impl BrowserDisplay {
 
         let job = ProcessJob::create()?;
 
-        let pos_arg = format!("--window-position={},{}", monitor.rect.left, monitor.rect.top);
-        let size_arg = format!(
-            "--window-size={},{}",
-            monitor.rect.width(),
-            monitor.rect.height()
-        );
-        let profile_arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
-        let app_arg = format!("--app={url}");
+        let args = vec![
+            "--kiosk".to_string(),
+            format!("--app={url}"),
+            format!("--user-data-dir={}", profile_dir.to_string_lossy()),
+            format!("--window-position={},{}", monitor.rect.left, monitor.rect.top),
+            format!(
+                "--window-size={},{}",
+                monitor.rect.width(),
+                monitor.rect.height()
+            ),
+            "--autoplay-policy=no-user-gesture-required".to_string(),
+            "--no-first-run".to_string(),
+            "--no-default-browser-check".to_string(),
+            "--disable-infobars".to_string(),
+            "--disable-session-crashed-bubble".to_string(),
+            "--disable-background-timer-throttling".to_string(),
+            "--disable-renderer-backgrounding".to_string(),
+            "--disable-features=TranslateUI".to_string(),
+        ];
 
-        let child = Command::new(browser_exe)
-            .args([
-                "--kiosk",
-                &app_arg,
-                &profile_arg,
-                &pos_arg,
-                &size_arg,
-                "--autoplay-policy=no-user-gesture-required",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-infobars",
-                "--disable-session-crashed-bubble",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-                "--disable-features=TranslateUI",
-            ])
-            .spawn()
-            .map_err(|e| format!("Gagal menjalankan browser {}: {e}", browser_exe.display()))?;
-
-        // Masukkan proses browser ke Job Object segera setelah dibuat
-        let raw_handle = child.as_raw_handle() as HANDLE;
-        let _ = job.assign_process(raw_handle);
+        let (proc_handle, proc_pid) = spawn_process_in_job(browser_exe, &args, &job)?;
 
         self.job = Some(job);
-        self.child = Some(child);
+        self.process_handle = proc_handle;
+        self.process_pid = proc_pid;
         self.browser_hwnd = 0;
         self.active_url = url.to_string();
         self.active_browser = Some(browser_exe.to_path_buf());
@@ -257,7 +369,6 @@ impl BrowserDisplay {
     }
 
     /// Menjaga posisi browser pada monitor target TANPA mencuri fokus dari layar utama petugas!
-    /// Hanya memanggil `SetWindowPos(..., SWP_NOACTIVATE)` bila rect/style/z-order benar-benar berubah.
     pub fn enforce_monitor_bounds(&mut self, monitor: &MonitorInfo, always_on_top: bool) {
         self.last_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
@@ -282,10 +393,8 @@ impl BrowserDisplay {
         if wpid == 0 {
             return false;
         }
-        if let Some(ref child) = self.child {
-            if wpid == child.id() {
-                return true;
-            }
+        if self.process_pid != 0 && wpid == self.process_pid {
+            return true;
         }
         if let Some(ref job) = self.job {
             if job.contains_pid(wpid) {
@@ -295,8 +404,6 @@ impl BrowserDisplay {
         false
     }
 
-    /// Mencari jendela top-level yang 100% TERVERIFIKASI milik proses/Job Object Sigita.
-    /// TIDAK PERNAH mengambil sembarang jendela baru milik aplikasi petugas!
     fn find_owned_browser_window(&self) -> Option<HWND> {
         let all = snapshot_visible_top_windows();
         for &hwnd in &all {
@@ -308,16 +415,19 @@ impl BrowserDisplay {
     }
 
     /// Menghentikan HANYA pohon proses browser di dalam Job Object milik Sigita.
-    /// Tidak pernah menjalankan `taskkill` pada PID yang tidak terverifikasi!
     pub fn stop(&mut self) {
         if let Some(job) = self.job.take() {
             job.terminate();
             drop(job);
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if self.process_handle != 0 {
+            unsafe {
+                TerminateProcess(self.process_handle, 0);
+                CloseHandle(self.process_handle);
+            }
+            self.process_handle = 0;
         }
+        self.process_pid = 0;
         self.browser_hwnd = 0;
         self.last_monitor = None;
     }
@@ -330,8 +440,6 @@ impl Drop for BrowserDisplay {
     }
 }
 
-/// Memasang jendela secara borderless di monitor target TANPA `SW_RESTORE` (tidak pernah mencuri fokus!).
-/// Jika jendela sudah berada di koordinat, style, dan z-order yang benar, fungsi ini menjadi no-op.
 fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -362,12 +470,12 @@ fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) 
         let is_minimized = IsIconic(hwnd) != 0;
         let is_visible = IsWindowVisible(hwnd) != 0;
 
-        if !style_changed && !ex_changed && !z_changed && !rect_changed && !is_minimized && is_visible {
+        if !style_changed && !ex_changed && !z_changed && !rect_changed && !is_minimized && is_visible
+        {
             return;
         }
 
         if is_minimized || !is_visible {
-            // SW_SHOWNOACTIVATE memunculkan/restore window TANPA mengambil fokus keyboard petugas
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
@@ -420,8 +528,34 @@ mod tests {
     fn job_object_tracks_only_assigned_process() {
         let job = ProcessJob::create().expect("Job Object harus berhasil dibuat di Windows");
         let my_pid = std::process::id();
-        // Proses test kita sendiri BELUM di-assign ke job baru ini -> harus false!
         assert!(!job.contains_pid(my_pid));
         assert!(!job.contains_pid(0));
+    }
+
+    #[test]
+    fn suspended_spawn_assigns_process_to_job_before_resume() {
+        let job = ProcessJob::create().expect("Job Object harus berhasil dibuat");
+        let cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let args = vec!["/C".to_string(), "ping 127.0.0.1 -n 3 >nul".to_string()];
+        let (handle, pid) = spawn_process_in_job(cmd, &args, &job)
+            .expect("spawn_process_in_job harus berhasil");
+        assert!(job.contains_pid(pid));
+        job.terminate();
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+
+    #[test]
+    fn command_line_quoting_handles_spaces() {
+        let line = build_windows_command_line(
+            Path::new(r"C:\Program Files\Google\Chrome\chrome.exe"),
+            &[
+                "--kiosk".to_string(),
+                r"--user-data-dir=C:\Users\Test User\AppData\Local\sigita".to_string(),
+            ],
+        );
+        assert!(line.starts_with(r#""C:\Program Files\Google\Chrome\chrome.exe" --kiosk "#));
+        assert!(line.contains(r#""--user-data-dir=C:\Users\Test User\AppData\Local\sigita""#));
     }
 }

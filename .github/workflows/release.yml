@@ -71,29 +71,47 @@ jobs:
       - name: Run unit tests (Modern & Legacy)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location legacy
           cargo +1.77.2 test
+          $rc = $LASTEXITCODE
           Pop-Location
+          if ($rc -ne 0) { exit $rc }
 
       - name: Build Modern Engine (GPUI Kit + WebView2)
         shell: pwsh
-        run: cargo build --release
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Legacy Engine (Rust 1.77.2 + Static CRT)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           Push-Location legacy
           cargo +1.77.2 build --release
+          $rc = $LASTEXITCODE
           Pop-Location
+          if ($rc -ne 0) { exit $rc }
 
       - name: Test & Build Universal Single-EXE Launcher
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           Push-Location launcher
           cargo +1.77.2 test
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           cargo +1.77.2 build --release
+          $rc = $LASTEXITCODE
           Pop-Location
+          if ($rc -ne 0) { exit $rc }
 
       - name: Package dist/sigita-display.exe + SHA-256 checksum
         shell: pwsh

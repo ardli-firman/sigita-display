@@ -343,12 +343,8 @@ impl HostState {
                 tracing::info!("WebView2 berhasil dibuat ulang pada percobaan ke-{attempt}.");
                 self.is_reconnecting = false;
                 self.cancel_reconnect_timer();
-                if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
-                    if let Err(e) = self.display.navigate(&url) {
-                        tracing::warn!("Navigasi pasca-recovery gagal: {e:#}");
-                        self.schedule_reconnect(&url, 11);
-                    }
-                }
+                // Pastikan window display ditampilkan kembali pada monitor target + tepat 1x navigasi
+                self.sync_display_and_status(true);
             }
             Err(e) => {
                 let backoff = compute_recovery_backoff_secs(
