@@ -368,23 +368,23 @@ impl HostState {
             }
         }
 
-        // Kelola background health monitor: memantau URL utama + opsional `health_check_url` saat Active
-        // (supaya saat SIMRS 500/502/504 atau AJAX gagal, web TV TETAP TAMPIL sambil layar utama diberi alert!)
+        // Kelola background health monitor: memisahkan URL halaman utama vs `health_check_url` (API)
+        // sehingga redirect 302 ke halaman login pada `health_check_url` dikembalikan sebagai `Unverified`!
         if state == DisplayStateKind::Active {
-            let mut targets = Vec::new();
+            let mut main_urls = Vec::new();
             if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
-                targets.push(url);
+                main_urls.push(url);
             }
+            let mut api_urls = Vec::new();
             if let Some(raw_hc) = self.config.health_check_url.as_deref() {
                 if let Ok(Some(hc_url)) = normalize_optional_url(raw_hc) {
-                    if !targets.contains(&hc_url) {
-                        targets.push(hc_url);
-                    }
+                    api_urls.push(hc_url);
                 }
             }
             let probe_interval = self.config.retry_interval_secs.max(10);
             self.health.set_targets(
-                targets,
+                main_urls,
+                api_urls,
                 probe_interval,
                 self.config.allow_insecure_https_health_check,
             );
@@ -398,7 +398,7 @@ impl HostState {
             self.ajax_degraded_reason = None;
             self.pending_safe_reload_seq = None;
             self.pending_safe_reload_ajax_gen = None;
-            self.health.set_targets(Vec::new(), 10, false);
+            self.health.set_targets(Vec::new(), Vec::new(), 10, false);
         }
 
         self.sync_primary_alert();

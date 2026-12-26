@@ -35,7 +35,8 @@ pub enum HealthResult {
 }
 
 struct SharedHealthState {
-    target_urls: Vec<String>,
+    main_urls: Vec<String>,
+    api_urls: Vec<String>,
     extra_probe_urls: Vec<String>,
     interval_secs: u32,
     allow_insecure_https: bool,
@@ -61,7 +62,8 @@ impl HealthMonitor {
         let raw_hwnd = host_hwnd.0 as isize;
         let shared = Arc::new((
             Mutex::new(SharedHealthState {
-                target_urls: Vec::new(),
+                main_urls: Vec::new(),
+                api_urls: Vec::new(),
                 extra_probe_urls: Vec::new(),
                 interval_secs: 10,
                 allow_insecure_https: false,
@@ -84,18 +86,21 @@ impl HealthMonitor {
                 loop {
                     let (urls, mut ajax_urls, interval_secs, allow_insecure, manual_seq_opt, gen_before, should_stop) = {
                         let mut st = lock.lock().unwrap();
-                        while st.target_urls.is_empty() && !st.stop {
+                        while st.main_urls.is_empty() && st.api_urls.is_empty() && !st.stop {
                             st = cvar.wait(st).unwrap();
                         }
                         let m_seq = st.immediate_probe_seq.take();
-                        let extra = if m_seq.is_some() {
-                            st.extra_probe_urls.drain(..).collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
+                        let mut api_and_ajax = st.api_urls.clone();
+                        if m_seq.is_some() {
+                            for extra in st.extra_probe_urls.drain(..) {
+                                if !api_and_ajax.contains(&extra) {
+                                    api_and_ajax.push(extra);
+                                }
+                            }
+                        }
                         (
-                            st.target_urls.clone(),
-                            extra,
+                            st.main_urls.clone(),
+                            api_and_ajax,
                             st.interval_secs.clamp(5, 60),
                             st.allow_insecure_https,
                             m_seq,
@@ -124,16 +129,23 @@ impl HealthMonitor {
                         }
                         // PENTING: cek stop/generation SEBELUM mengonsumsi immediate_probe_seq & extra_probe_urls
                         // agar permintaan manual tidak pernah terbuang diam-diam saat target berubah!
-                        if st.stop || st.generation != gen_before || st.target_urls.is_empty() {
+                        if st.stop
+                            || st.generation != gen_before
+                            || (st.main_urls.is_empty() && st.api_urls.is_empty())
+                        {
                             continue;
                         }
                         if let Some(seq) = st.immediate_probe_seq.take() {
                             active_manual_seq = Some(seq);
-                            ajax_urls = st.extra_probe_urls.drain(..).collect();
+                            for extra in st.extra_probe_urls.drain(..) {
+                                if !ajax_urls.contains(&extra) {
+                                    ajax_urls.push(extra);
+                                }
+                            }
                         }
                     }
 
-                    if !urls.is_empty() {
+                    if !urls.is_empty() || !ajax_urls.is_empty() {
                         let probe_res =
                             check_targets_and_ajax_health(&urls, &ajax_urls, allow_insecure);
                         let (notify, notify_seq) = {
@@ -207,20 +219,24 @@ impl HealthMonitor {
 
     pub fn set_targets(
         &self,
-        urls: Vec<String>,
+        main_urls: Vec<String>,
+        api_urls: Vec<String>,
         interval_secs: u32,
         allow_insecure_https: bool,
     ) {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
         let norm_interval = interval_secs.clamp(5, 60);
-        if st.target_urls == urls
+        if st.main_urls == main_urls
+            && st.api_urls == api_urls
             && st.interval_secs == norm_interval
             && st.allow_insecure_https == allow_insecure_https
         {
             return;
         }
-        st.target_urls = urls.clone();
+        let empty = main_urls.is_empty() && api_urls.is_empty();
+        st.main_urls = main_urls;
+        st.api_urls = api_urls;
         st.extra_probe_urls.clear();
         st.interval_secs = norm_interval;
         st.allow_insecure_https = allow_insecure_https;
@@ -228,7 +244,7 @@ impl HealthMonitor {
         st.last_manual_probe = None;
         st.generation = st.generation.wrapping_add(1);
         st.consecutive_failures = 0;
-        st.last_result = if urls.is_empty() {
+        st.last_result = if empty {
             HealthResult::Idle
         } else {
             HealthResult::Healthy
@@ -241,7 +257,7 @@ impl HealthMonitor {
     pub fn request_immediate_probe_with_extra(&self, extra_urls: Vec<String>) -> Option<u64> {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
-        if st.target_urls.is_empty() || st.stop {
+        if (st.main_urls.is_empty() && st.api_urls.is_empty()) || st.stop {
             return None;
         }
         let seq = st.next_manual_seq;
@@ -272,7 +288,8 @@ impl HealthMonitor {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
         st.stop = true;
-        st.target_urls.clear();
+        st.main_urls.clear();
+        st.api_urls.clear();
         st.extra_probe_urls.clear();
         cvar.notify_all();
     }
@@ -576,9 +593,11 @@ pub fn evaluate_http_response_head_with_mode(
         Some(code) if code >= 400 => {
             HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {code}"))
         }
-        Some(code) if reject_redirect && (300..400).contains(&code) => HealthResult::Unverified(
-            format!("Endpoint AJAX mengembalikan redirect HTTP {code} yang belum terverifikasi"),
-        ),
+        Some(code) if reject_redirect && (300..400).contains(&code) && code != 304 => {
+            HealthResult::Unverified(format!(
+                "Endpoint AJAX/API mengembalikan redirect HTTP {code} yang belum terverifikasi"
+            ))
+        }
         Some(code) if code >= 100 => HealthResult::Healthy,
         _ => HealthResult::Unhealthy("Respons server bukan HTTP yang valid".to_string()),
     }
@@ -736,12 +755,18 @@ fn check_https_via_winhttp(
 
         if reject_redirect {
             let disable_redir = WINHTTP_DISABLE_REDIRECTS;
-            let _ = f_set_opt(
+            if f_set_opt(
                 h_req,
                 WINHTTP_OPTION_DISABLE_FEATURE,
                 &disable_redir as *const u32 as *const c_void,
                 size_of::<u32>() as u32,
-            );
+            ) == 0
+            {
+                f_close(h_req);
+                f_close(h_connect);
+                f_close(h_session);
+                return None;
+            }
         }
 
         if allow_insecure_https {
@@ -773,9 +798,9 @@ fn check_https_via_winhttp(
                 HealthResult::Unhealthy("Gagal membaca status respons HTTPS".to_string())
             } else if status_code >= 400 {
                 HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {status_code}"))
-            } else if reject_redirect && (300..400).contains(&status_code) {
+            } else if reject_redirect && (300..400).contains(&status_code) && status_code != 304 {
                 HealthResult::Unverified(format!(
-                    "Endpoint AJAX HTTPS mengembalikan redirect HTTP {status_code} yang belum terverifikasi"
+                    "Endpoint AJAX/API HTTPS mengembalikan redirect HTTP {status_code} yang belum terverifikasi"
                 ))
             } else if status_code >= 100 {
                 HealthResult::Healthy
@@ -901,5 +926,43 @@ mod tests {
             evaluate_http_response_head_with_mode("HTTP/1.1 200 OK\r\n", true),
             HealthResult::Healthy
         );
+        assert_eq!(
+            evaluate_http_response_head_with_mode("HTTP/1.1 304 Not Modified\r\n", true),
+            HealthResult::Healthy
+        );
+    }
+
+    #[test]
+    fn configured_api_302_redirect_returns_unverified_even_when_main_page_is_200() {
+        let ok_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_p = ok_l.local_addr().unwrap().port();
+        let redir_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_p = redir_l.local_addr().unwrap().port();
+
+        let h1 = thread::spawn(move || {
+            if let Ok((mut s, _)) = ok_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+        let h2 = thread::spawn(move || {
+            if let Ok((mut s, _)) = redir_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+
+        let res = check_targets_and_ajax_health(
+            &[format!("http://127.0.0.1:{ok_p}/display")],
+            &[format!("http://127.0.0.1:{redir_p}/api/nomor")],
+            false,
+        );
+        let _ = h1.join();
+        let _ = h2.join();
+        assert!(matches!(res, HealthResult::Unverified(_)));
     }
 }

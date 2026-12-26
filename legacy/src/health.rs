@@ -36,7 +36,8 @@ pub enum HealthResult {
 }
 
 struct SharedHealthState {
-    target_urls: Vec<String>,
+    main_urls: Vec<String>,
+    api_urls: Vec<String>,
     interval_secs: u32,
     allow_insecure_https: bool,
     stop: bool,
@@ -58,7 +59,8 @@ impl HealthMonitor {
     pub fn start(host_hwnd: HWND) -> Self {
         let shared = Arc::new((
             Mutex::new(SharedHealthState {
-                target_urls: Vec::new(),
+                main_urls: Vec::new(),
+                api_urls: Vec::new(),
                 interval_secs: 5,
                 allow_insecure_https: false,
                 stop: false,
@@ -75,13 +77,14 @@ impl HealthMonitor {
             .spawn(move || {
                 let (ref lock, ref cvar) = *worker_shared;
                 loop {
-                    let (urls, interval_secs, allow_insecure, gen_before, should_stop) = {
+                    let (main_urls, api_urls, interval_secs, allow_insecure, gen_before, should_stop) = {
                         let mut st = lock.lock().unwrap();
-                        while st.target_urls.is_empty() && !st.stop {
+                        while st.main_urls.is_empty() && st.api_urls.is_empty() && !st.stop {
                             st = cvar.wait(st).unwrap();
                         }
                         (
-                            st.target_urls.clone(),
+                            st.main_urls.clone(),
+                            st.api_urls.clone(),
                             st.interval_secs.clamp(2, 60),
                             st.allow_insecure_https,
                             st.generation,
@@ -93,8 +96,9 @@ impl HealthMonitor {
                         break;
                     }
 
-                    if !urls.is_empty() {
-                        let probe_res = check_targets_health(&urls, allow_insecure);
+                    if !main_urls.is_empty() || !api_urls.is_empty() {
+                        let probe_res =
+                            check_targets_and_api_health(&main_urls, &api_urls, allow_insecure);
                         let notify = {
                             let mut st = lock.lock().unwrap();
                             if st.stop || st.generation != gen_before {
@@ -157,19 +161,22 @@ impl HealthMonitor {
 
     pub fn set_targets(
         &self,
-        urls: Vec<String>,
+        main_urls: Vec<String>,
+        api_urls: Vec<String>,
         interval_secs: u32,
         allow_insecure_https: bool,
         force_recheck: bool,
     ) {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
-        let changed = st.target_urls != urls
+        let changed = st.main_urls != main_urls
+            || st.api_urls != api_urls
             || st.allow_insecure_https != allow_insecure_https
             || force_recheck;
         st.interval_secs = interval_secs.clamp(2, 60);
         if changed {
-            st.target_urls = urls;
+            st.main_urls = main_urls;
+            st.api_urls = api_urls;
             st.allow_insecure_https = allow_insecure_https;
             st.consecutive_failures = 0;
             st.last_result = HealthResult::Checking;
@@ -196,11 +203,27 @@ impl Drop for HealthMonitor {
     }
 }
 
-pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
+pub fn check_targets_and_api_health(
+    main_urls: &[String],
+    api_urls: &[String],
+    allow_insecure_https: bool,
+) -> HealthResult {
     let total_deadline = Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS);
     let mut unverified_reason: Option<String> = None;
-    for url in urls {
-        match check_url_health_inner(url, allow_insecure_https, total_deadline) {
+    for url in main_urls {
+        match check_url_health_inner(url, allow_insecure_https, false, total_deadline) {
+            HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
+            HealthResult::Unverified(r) => {
+                if unverified_reason.is_none() {
+                    unverified_reason = Some(r);
+                }
+            }
+            HealthResult::Healthy | HealthResult::Checking => {}
+        }
+    }
+    // Khusus endpoint API terkonfigurasi (`health_check_url`): tolak redirect 3xx sebagai Unverified!
+    for url in api_urls {
+        match check_url_health_inner(url, allow_insecure_https, true, total_deadline) {
             HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
             HealthResult::Unverified(r) => {
                 if unverified_reason.is_none() {
@@ -218,9 +241,15 @@ pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> Heal
 }
 
 #[cfg(test)]
+pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
+    check_targets_and_api_health(urls, &[], allow_insecure_https)
+}
+
+#[cfg(test)]
 pub fn check_url_health(valid_url: &str) -> HealthResult {
     check_url_health_inner(
         valid_url,
+        false,
         false,
         Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS),
     )
@@ -312,6 +341,7 @@ fn resolve_socket_addrs_with_timeout(
 fn check_url_health_inner(
     valid_url: &str,
     allow_insecure_https: bool,
+    reject_redirect: bool,
     deadline: Instant,
 ) -> HealthResult {
     if Instant::now() >= deadline {
@@ -319,7 +349,9 @@ fn check_url_health_inner(
     }
 
     if valid_url.starts_with("https://") {
-        if let Some(res) = check_https_via_winhttp(valid_url, allow_insecure_https, deadline) {
+        if let Some(res) =
+            check_https_via_winhttp(valid_url, allow_insecure_https, reject_redirect, deadline)
+        {
             return res;
         }
     }
@@ -433,17 +465,31 @@ fn check_url_health_inner(
         return HealthResult::Unhealthy("Server menutup koneksi tanpa respons".to_string());
     }
     let head = String::from_utf8_lossy(&collected);
-    evaluate_http_response_head(&head)
+    evaluate_http_response_head_with_mode(&head, reject_redirect)
+}
+
+#[cfg(test)]
+pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
+    evaluate_http_response_head_with_mode(response_head, false)
 }
 
 /// Evaluasi ketat baris status HTTP:
 /// - Respons bukan HTTP valid -> Unhealthy!
 /// - Status >= 400 (404, 500, 502, 503, dll) -> Unhealthy!
+/// - Status 3xx (selain 304) pada endpoint API (`reject_redirect`) -> Unverified!
 /// - Status 100..399 -> Healthy!
-pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
+pub fn evaluate_http_response_head_with_mode(
+    response_head: &str,
+    reject_redirect: bool,
+) -> HealthResult {
     match parse_http_status_code(response_head) {
         Some(code) if code >= 400 => {
             HealthResult::Unhealthy(format!("Server mengembalikan error HTTP {code}"))
+        }
+        Some(code) if reject_redirect && (300..400).contains(&code) && code != 304 => {
+            HealthResult::Unverified(format!(
+                "Endpoint API mengembalikan redirect HTTP {code} yang belum terverifikasi"
+            ))
         }
         Some(code) if code >= 100 => HealthResult::Healthy,
         _ => HealthResult::Unhealthy("Respons server bukan HTTP yang valid".to_string()),
@@ -455,6 +501,7 @@ pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
 fn check_https_via_winhttp(
     valid_url: &str,
     allow_insecure_https: bool,
+    reject_redirect: bool,
     deadline: Instant,
 ) -> Option<HealthResult> {
     let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
@@ -471,6 +518,8 @@ fn check_https_via_winhttp(
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x2000;
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
     const SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS: u32 = 0x3300;
+    const WINHTTP_OPTION_DISABLE_FEATURE: u32 = 63;
+    const WINHTTP_DISABLE_REDIRECTS: u32 = 0x0000_0002;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
@@ -596,6 +645,23 @@ fn check_https_via_winhttp(
             return None;
         }
 
+        if reject_redirect {
+            let disable_redir = WINHTTP_DISABLE_REDIRECTS;
+            if set_option(
+                req,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                &disable_redir as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            ) == 0
+            {
+                close_h(req);
+                close_h(conn);
+                close_h(session);
+                FreeLibrary(hmod);
+                return None;
+            }
+        }
+
         if allow_insecure_https {
             let sec_flags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
             let _ = set_option(
@@ -623,6 +689,11 @@ fn check_https_via_winhttp(
                 if status_code >= 400 {
                     Some(HealthResult::Unhealthy(format!(
                         "Server HTTPS mengembalikan error HTTP {status_code}"
+                    )))
+                } else if reject_redirect && (300..400).contains(&status_code) && status_code != 304
+                {
+                    Some(HealthResult::Unverified(format!(
+                        "Endpoint API HTTPS mengembalikan redirect HTTP {status_code} yang belum terverifikasi"
                     )))
                 } else if status_code >= 100 {
                     Some(HealthResult::Healthy)
@@ -754,7 +825,7 @@ mod tests {
 
         let url = format!("http://127.0.0.1:{port}/antrian");
         let monitor = HealthMonitor::start(0);
-        monitor.set_targets(vec![url.clone()], 5, false, false);
+        monitor.set_targets(vec![url.clone()], Vec::new(), 5, false, false);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
@@ -767,7 +838,7 @@ mod tests {
 
         // Memanggil set_targets ulang dengan force_recheck=false (seperti saat WM_APP_HEALTH_UPDATE)
         // WAJIB mempertahankan status Healthy dan TIDAK kembali ke Checking!
-        monitor.set_targets(vec![url], 5, false, false);
+        monitor.set_targets(vec![url], Vec::new(), 5, false, false);
         assert_eq!(monitor.current_result(), HealthResult::Healthy);
 
         monitor.stop();
@@ -818,5 +889,41 @@ mod tests {
             assert!(r > 0 && c > 0 && s > 0 && rv > 0);
             assert!(r + c + s + rv <= rem);
         }
+    }
+
+    #[test]
+    fn legacy_configured_api_302_redirect_returns_unverified_even_when_main_is_200() {
+        use std::net::TcpListener;
+
+        let ok_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_p = ok_l.local_addr().unwrap().port();
+        let redir_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_p = redir_l.local_addr().unwrap().port();
+
+        let h1 = thread::spawn(move || {
+            if let Ok((mut s, _)) = ok_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+            }
+        });
+        let h2 = thread::spawn(move || {
+            if let Ok((mut s, _)) = redir_l.accept() {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+
+        let res = check_targets_and_api_health(
+            &[format!("http://127.0.0.1:{ok_p}/display")],
+            &[format!("http://127.0.0.1:{redir_p}/api/nomor")],
+            false,
+        );
+        let _ = h1.join();
+        let _ = h2.join();
+        assert!(matches!(res, HealthResult::Unverified(_)));
     }
 }

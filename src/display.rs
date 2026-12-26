@@ -350,7 +350,9 @@ pub fn classify_ajax_response(
     let key = normalize_ajax_endpoint_key(&req);
     if status_code >= 500 || status_code == 408 || status_code == 429 {
         Some((key, false))
-    } else if (200..400).contains(&status_code) {
+    } else if (200..300).contains(&status_code) || status_code == 304 {
+        // Hanya 2xx (atau 304 Not Modified) yang dihitung sebagai respons sehat/pemulihan AJAX;
+        // redirect 302 (mis. ke halaman login CI4) TIDAK boleh dianggap sebagai pemulihan!
         Some((key, true))
     } else {
         None
@@ -1296,7 +1298,14 @@ mod tests {
         );
         assert!(tracker.reported_degraded);
 
-        // 7. POST /antrian/get_data pulih 200 OK -> sekarang semua pulih -> Some(true)!
+        // 7. Redirect 302 pada POST /antrian/get_data TIDAK boleh dianggap pemulihan!
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 302),
+            None
+        );
+        assert!(tracker.reported_degraded);
+
+        // 8. POST /antrian/get_data pulih 200 OK -> sekarang semua pulih -> Some(true)!
         assert_eq!(
             tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 200),
             Some(true)

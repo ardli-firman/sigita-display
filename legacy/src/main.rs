@@ -249,8 +249,13 @@ impl LegacyHost {
         self.last_topology_sig = topology_signature(&self.monitors);
 
         if !self.startup_ready {
-            self.health
-                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
+            self.health.set_targets(
+                Vec::new(),
+                Vec::new(),
+                self.config.retry_interval_secs,
+                false,
+                false,
+            );
             self.set_status(
                 DisplayStateKind::Connecting,
                 format!("Menunggu startup ({} dtk)...", self.config.startup_delay_secs),
@@ -261,8 +266,13 @@ impl LegacyHost {
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect();
             self.pending_browser_restart = false;
-            self.health
-                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
+            self.health.set_targets(
+                Vec::new(),
+                Vec::new(),
+                self.config.retry_interval_secs,
+                false,
+                false,
+            );
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -275,8 +285,13 @@ impl LegacyHost {
             Err(_) => {
                 self.cancel_reconnect();
                 self.pending_browser_restart = false;
-                self.health
-                    .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
+                self.health.set_targets(
+                    Vec::new(),
+                    Vec::new(),
+                    self.config.retry_interval_secs,
+                    false,
+                    false,
+                );
                 self.browser.stop();
                 self.backdrop.hide();
                 apply_prevent_sleep(false);
@@ -291,8 +306,13 @@ impl LegacyHost {
         else {
             self.cancel_reconnect();
             self.pending_browser_restart = false;
-            self.health
-                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
+            self.health.set_targets(
+                Vec::new(),
+                Vec::new(),
+                self.config.retry_interval_secs,
+                false,
+                false,
+            );
             self.browser.stop();
             self.backdrop.hide();
             apply_prevent_sleep(false);
@@ -311,8 +331,13 @@ impl LegacyHost {
 
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
             self.pending_browser_restart = false;
-            self.health
-                .set_targets(Vec::new(), self.config.retry_interval_secs, false, false);
+            self.health.set_targets(
+                Vec::new(),
+                Vec::new(),
+                self.config.retry_interval_secs,
+                false,
+                false,
+            );
             self.browser.stop();
             self.backdrop.show(
                 &monitor,
@@ -329,17 +354,17 @@ impl LegacyHost {
         };
 
         apply_prevent_sleep(self.config.prevent_sleep);
-        let mut health_targets = vec![valid_url.clone()];
+        let main_targets = vec![valid_url.clone()];
+        let mut api_targets = Vec::new();
         if let Some(raw_hc) = self.config.health_check_url.as_deref() {
             if let Ok(Some(hc_url)) = normalize_optional_url(raw_hc) {
-                if !health_targets.contains(&hc_url) {
-                    health_targets.push(hc_url);
-                }
+                api_targets.push(hc_url);
             }
         }
-        // 100% NON-BLOCKING: hanya reset ke `Checking` bila URL berubah atau diminta eksplisit (`force_recheck_health`).
+        // 100% NON-BLOCKING: pisahkan halaman utama vs `health_check_url` (API) agar redirect 302 pada API -> Unverified!
         self.health.set_targets(
-            health_targets,
+            main_targets,
+            api_targets,
             self.config.retry_interval_secs,
             self.config.allow_insecure_https_health_check,
             force_recheck_health,
