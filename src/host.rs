@@ -181,14 +181,9 @@ impl HostState {
                 monitor.connector
             );
 
-            let state_kind = if self.preview_on_primary {
-                DisplayStateKind::PreviewPrimary
-            } else {
-                DisplayStateKind::Connecting
-            };
             let label = format!("Memuat di {}...", monitor.short_label());
             self.set_status(
-                state_kind,
+                DisplayStateKind::Connecting,
                 label,
                 Some(monitor.short_label()),
                 Some(format!("{} ({})", monitor.adapter_name, monitor.connector)),

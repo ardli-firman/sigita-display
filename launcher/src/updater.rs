@@ -1222,18 +1222,89 @@ pub fn cleanup_stale_update_artifacts_with_lock(current_exe: &Path, lock_path: &
     let _ = fs::remove_file(&new_path);
 }
 
+/// Menulis transisi state lock secara atomik (`tmp` + `sync_all` + `ReplaceFileW` / `rename`)
+/// agar file lock tidak pernah terpotong setengah tulis saat listrik padam.
 fn write_lock_overwrite(lock_path: &Path, rec: &UpdateLockRecord) -> Result<(), String> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Gagal membuat folder transaksi {}: {e}", parent.display()))?;
     }
-    let mut f = File::create(lock_path)
-        .map_err(|e| format!("Gagal memperbarui lock transaksi {}: {e}", lock_path.display()))?;
-    f.write_all(rec.serialize().as_bytes())
-        .map_err(|e| format!("Gagal menulis isi lock transaksi: {e}"))?;
-    f.sync_all()
-        .map_err(|e| format!("Gagal flush lock transaksi: {e}"))?;
-    Ok(())
+    let tmp_path = sibling_with_suffix(lock_path, ".tmp");
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("Gagal menulis lock sementara {}: {e}", tmp_path.display()))?;
+        f.write_all(rec.serialize().as_bytes())
+            .map_err(|e| format!("Gagal menulis isi lock transaksi: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Gagal flush lock transaksi: {e}"))?;
+    }
+
+    if lock_path.exists() {
+        let lock_w = to_wide_null(&lock_path.to_string_lossy());
+        let tmp_w = to_wide_null(&tmp_path.to_string_lossy());
+        let ok = unsafe {
+            ReplaceFileW(
+                lock_w.as_ptr(),
+                tmp_w.as_ptr(),
+                null(),
+                REPLACEFILE_WRITE_THROUGH,
+                null(),
+                null(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        // Fallback rename
+        let _ = fs::remove_file(lock_path);
+    }
+
+    fs::rename(&tmp_path, lock_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Gagal memperbarui lock transaksi {}: {e}", lock_path.display())
+    })
+}
+
+/// Menentukan pasangan `(target_exe, bak_path)` yang sah untuk pemulihan backup:
+/// - Jika lock mencatat `rec.target_exe`, gunakan `rec.target_exe` (BUKAN salinan .exe lain yang kebetulan dijalankan!).
+/// - Memvalidasi bahwa `bak_path` benar-benar pasangan `<target_exe>.bak` agar backup tidak pernah menimpa lokasi salah!
+pub fn resolve_recovery_pair(
+    current_exe: &Path,
+    rec: Option<&UpdateLockRecord>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if let Some(r) = rec {
+        let target = if !r.target_exe.as_os_str().is_empty() {
+            r.target_exe.clone()
+        } else {
+            current_exe.to_path_buf()
+        };
+        let expected_bak = sibling_with_suffix(&target, ".bak");
+        let bak = if !r.bak_path.as_os_str().is_empty() {
+            r.bak_path.clone()
+        } else {
+            expected_bak.clone()
+        };
+
+        if !bak.exists() {
+            return Ok(None);
+        }
+        // Validasi pasangan target <-> bak agar tidak pernah menimpa salinan EXE di folder berbeda
+        if bak != expected_bak {
+            return Err(format!(
+                "Pasangan backup tidak cocok dengan target! Backup '{}' bukan milik '{}'.",
+                bak.display(),
+                target.display()
+            ));
+        }
+        return Ok(Some((target, bak)));
+    }
+
+    let default_bak = sibling_with_suffix(current_exe, ".bak");
+    if default_bak.exists() {
+        Ok(Some((current_exe.to_path_buf(), default_bak)))
+    } else {
+        Ok(None)
+    }
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1260,52 +1331,49 @@ fn is_pid_alive(pid: u32) -> bool {
 
 /// Memeriksa lock transaksi atau file `.bak` yang tertinggal sebelum memulai update baru:
 /// - Jika lock `PREPARING` berasal dari proses updater yang sudah mati -> pulihkan otomatis dan lanjutkan cek update!
-/// - Jika `ROLLBACK_REQUIRED` atau ditemukan `.bak` tanpa lock -> tawarkan pemulihan backup kepada pengguna!
+/// - Jika `ROLLBACK_REQUIRED` atau ditemukan `.bak` tanpa lock -> validasi pasangan `(target_exe, bak_path)` dan tawarkan pemulihan!
 fn check_pending_rollback_recovery() -> Option<Result<(), String>> {
-    let target_exe = std::env::current_exe().ok()?;
+    let current_exe = std::env::current_exe().ok()?;
     let lock_path = pending_update_lock_path();
-    let default_bak = sibling_with_suffix(&target_exe, ".bak");
 
     // Pulihkan dulu orphan lock `PREPARING` jika ada
-    cleanup_stale_update_artifacts_with_lock(&target_exe, &lock_path);
+    cleanup_stale_update_artifacts_with_lock(&current_exe, &lock_path);
 
-    let recovery_bak: Option<PathBuf> = if let Ok(raw) = fs::read_to_string(&lock_path) {
-        if let Some(rec) = UpdateLockRecord::parse(&raw) {
-            if rec.updater_pid != 0 && is_pid_alive(rec.updater_pid) {
-                return Some(Err(
-                    "Proses update lain sedang berjalan. Tunggu hingga selesai.".to_string(),
-                ));
-            }
-            if rec.bak_path.exists() {
-                Some(rec.bak_path)
-            } else if default_bak.exists() {
-                Some(default_bak)
-            } else {
-                let _ = fs::remove_file(&lock_path);
-                None
-            }
-        } else if default_bak.exists() {
-            Some(default_bak)
-        } else {
-            let _ = fs::remove_file(&lock_path);
-            None
+    let parsed_rec = fs::read_to_string(&lock_path)
+        .ok()
+        .and_then(|raw| UpdateLockRecord::parse(&raw));
+
+    if let Some(ref rec) = parsed_rec {
+        if rec.updater_pid != 0 && is_pid_alive(rec.updater_pid) {
+            return Some(Err(
+                "Proses update lain sedang berjalan. Tunggu hingga selesai.".to_string(),
+            ));
         }
-    } else if default_bak.exists() {
-        // File .bak ada meskipun tanpa lock -> JANGAN dihapus diam-diam, tawarkan pemulihan!
-        Some(default_bak)
-    } else {
-        None
+    }
+
+    let pair = match resolve_recovery_pair(&current_exe, parsed_rec.as_ref()) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            if parsed_rec.is_some() {
+                let _ = fs::remove_file(&lock_path);
+            }
+            return None;
+        }
+        Err(e) => return Some(Err(e)),
     };
 
-    let bak_path = recovery_bak?;
+    let (target_exe, bak_path) = pair;
 
     let choice = msg_box(
         "Pemulihan Backup Diperlukan — Sigita Display",
         &format!(
-            "Ditemukan file backup versi stabil dari transaksi update sebelumnya di:\n{}\n\n\
+            "Ditemukan file backup versi stabil dari transaksi update sebelumnya:\n\
+             • Backup : {}\n\
+             • Target : {}\n\n\
              Update baru diblokir demi melindungi backup tersebut.\n\
-             Pulihkan versi stabil dari backup sekarang?",
-            bak_path.display()
+             Pulihkan versi stabil ke lokasi target sekarang?",
+            bak_path.display(),
+            target_exe.display()
         ),
         MB_YESNO | MB_ICONQUESTION,
     );
@@ -1326,7 +1394,10 @@ fn check_pending_rollback_recovery() -> Option<Result<(), String>> {
             let _ = Command::new(&target_exe).spawn();
             msg_box(
                 "Pemulihan Berhasil — Sigita Display",
-                "Versi stabil berhasil dipulihkan dari backup dan dijalankan ulang.",
+                &format!(
+                    "Versi stabil berhasil dipulihkan ke:\n{}\n\ndan dijalankan ulang.",
+                    target_exe.display()
+                ),
                 MB_OK | MB_ICONINFORMATION,
             );
             Some(Ok(()))
@@ -1497,9 +1568,20 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     }
     std::thread::sleep(Duration::from_millis(500));
 
-    // 2. Transisi ke SWAPPING & lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi siap!)
+    // 2. Transisi ke SWAPPING secara atomik & wajib berhasil SEBELUM menyentuh target_exe!
     lock_rec.stage = UpdateStage::Swapping;
-    let _ = write_lock_overwrite(&lock_path, &lock_rec);
+    if let Err(e) = write_lock_overwrite(&lock_path, &lock_rec) {
+        let _ = fs::remove_file(&lock_path);
+        let _ = Command::new(target_exe).spawn();
+        msg_box(
+            "Sigita Display — Update Dibatalkan (Aman)",
+            &format!(
+                "Gagal mencatat state SWAPPING ke disk ({e}).\n\nVersi lama tetap utuh dan dijalankan ulang."
+            ),
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
 
     let bak_path = match atomic_replace_keep_backup(&staged_self, target_exe, exp_sha) {
         Ok(bak) => bak,
@@ -1524,9 +1606,32 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
         }
     };
 
-    // 3. Transisi ke WAITING_ACK, bersihkan cache engine lama, jalankan binary baru & tunggu readiness ack!
+    // 3. Transisi ke WAITING_ACK secara atomik (jika gagal tulis state, rollback segera demi konsistensi)
     lock_rec.stage = UpdateStage::WaitingAck;
-    let _ = write_lock_overwrite(&lock_path, &lock_rec);
+    if let Err(e) = write_lock_overwrite(&lock_path, &lock_rec) {
+        match rollback_from_backup(target_exe, &bak_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&lock_path);
+                let _ = Command::new(target_exe).spawn();
+                msg_box(
+                    "Sigita Display — Update Di-Rollback",
+                    &format!("Gagal menyimpan state WAITING_ACK ({e}). Versi lama telah dikembalikan."),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            Err(rb_err) => {
+                msg_box(
+                    "Sigita Display — Rollback Gagal",
+                    &format!(
+                        "Gagal menyimpan state WAITING_ACK ({e}) dan rollback gagal ({rb_err}).\nBackup aman di:\n{}",
+                        bak_path.display()
+                    ),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        return;
+    }
     let _ = fs::remove_dir_all(engine_cache_dir());
 
     let launch_confirmed = match Command::new(target_exe)
@@ -2004,6 +2109,48 @@ mod tests {
             bak_path: bak,
         };
         assert!(create_update_lock(&lock, &fresh_rec).is_ok());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn recovery_pair_uses_recorded_target_not_second_copy_and_rejects_mismatch() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_rec_pair_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let dir_a = tmp_dir.join("copy_a");
+        let dir_b = tmp_dir.join("copy_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let exe_a = dir_a.join("sigita-display.exe");
+        let bak_a = sibling_with_suffix(&exe_a, ".bak");
+        let exe_b = dir_b.join("sigita-display.exe");
+        fs::write(&exe_a, b"BROKEN_A").unwrap();
+        fs::write(&bak_a, b"GOOD_A").unwrap();
+        fs::write(&exe_b, b"COPY_B").unwrap();
+
+        // 1. Jika pemulihan dijalankan dari exe_b, target HARUS tetap exe_a (sesuai lock!), BUKAN exe_b!
+        let rec = UpdateLockRecord {
+            stage: UpdateStage::RollbackRequired,
+            updater_pid: 0,
+            token: "tok-a".to_string(),
+            target_exe: exe_a.clone(),
+            bak_path: bak_a.clone(),
+        };
+        let resolved = resolve_recovery_pair(&exe_b, Some(&rec)).unwrap().unwrap();
+        assert_eq!(resolved.0, exe_a);
+        assert_eq!(resolved.1, bak_a);
+
+        // 2. Jika lock menunjuk pasangan target & bak yang tidak cocok -> WAJIB error!
+        let mismatched = UpdateLockRecord {
+            stage: UpdateStage::RollbackRequired,
+            updater_pid: 0,
+            token: "tok-bad".to_string(),
+            target_exe: exe_b.clone(),
+            bak_path: bak_a.clone(),
+        };
+        assert!(resolve_recovery_pair(&exe_b, Some(&mismatched)).is_err());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
