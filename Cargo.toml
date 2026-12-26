@@ -1,6 +1,6 @@
 [package]
 name = "sigita-display"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "Sigita Display — Aplikasi penampil website antrian local network ke second screen (multi-GPU safe, zero-UAC Windows)"
 
