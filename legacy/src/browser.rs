@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::null;
@@ -160,11 +162,43 @@ impl Drop for ProcessJob {
 /// Menjalankan proses dalam keadaan `CREATE_SUSPENDED`, memasukkannya ke Job Object secara wajib,
 /// lalu memanggil `ResumeThread` sehingga 0% race window dan seluruh child process Chromium
 /// otomatis mewarisi Job Object sejak instruksi CPU pertama!
+/// Memvalidasi secara cepat bahwa file memiliki header Windows PE valid (`MZ` + `PE\0\0`)
+/// sebelum memanggil `CreateProcessW` agar Windows tidak memunculkan dialog modal
+/// "This app can't run on your PC" yang memblokir thread UI!
+pub fn is_valid_pe_executable(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() {
+        return false;
+    }
+    if &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+    if pe_offset < 64 || pe_offset > 1024 * 1024 {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(pe_offset)).is_err() {
+        return false;
+    }
+    let mut pe_sig = [0u8; 4];
+    f.read_exact(&mut pe_sig).is_ok() && &pe_sig == b"PE\0\0"
+}
+
 fn spawn_process_in_job(
     exe: &Path,
     args: &[String],
     job: &ProcessJob,
 ) -> Result<(HANDLE, u32), String> {
+    if !is_valid_pe_executable(exe) {
+        return Err(format!(
+            "File browser {} bukan executable Windows (PE) yang valid.",
+            exe.display()
+        ));
+    }
+
     let cmdline = build_windows_command_line(exe, args);
     let mut cmd_w = to_wide_null(&cmdline);
 
@@ -557,5 +591,15 @@ mod tests {
         );
         assert!(line.starts_with(r#""C:\Program Files\Google\Chrome\chrome.exe" --kiosk "#));
         assert!(line.contains(r#""--user-data-dir=C:\Users\Test User\AppData\Local\sigita""#));
+    }
+
+    #[test]
+    fn dummy_non_pe_browser_fails_fast_with_error() {
+        let tmp = std::env::temp_dir().join(format!("sigita_bad_pe_{}.exe", std::process::id()));
+        std::fs::write(&tmp, b"NOT A VALID PE EXECUTABLE").unwrap();
+        let job = ProcessJob::create().unwrap();
+        let res = spawn_process_in_job(&tmp, &[], &job);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(res.is_err(), "File non-PE wajib gagal di spawn_process_in_job");
     }
 }

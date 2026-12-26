@@ -830,6 +830,17 @@ pub fn run_manual_check_update() {
         return;
     }
 
+    // Cek apakah ada transaksi rollback yang belum tuntas SEBELUM mengecek update baru!
+    if let Some(handled) = check_pending_rollback_recovery() {
+        unsafe {
+            CloseHandle(mtx);
+        }
+        if let Err(err) = handled {
+            msg_box("Sigita Display — Pemulihan Backup", &err, MB_OK | MB_ICONERROR);
+        }
+        return;
+    }
+
     let res = run_check_and_stage_flow();
     unsafe {
         CloseHandle(mtx);
@@ -1097,39 +1108,146 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Memvalidasi isi file readiness ack (`<token>|<version>|<pid>`) yang ditulis oleh Host baru
-/// setelah Tray + Display + Win32 message loop aktif.
+/// Jika lock `ROLLBACK_REQUIRED|<bak_path>` masih aktif dari rollback gagal sebelumnya,
+/// tolak update baru dan tawarkan pemulihan backup kepada pengguna agar backup lama tidak pernah hilang.
+fn check_pending_rollback_recovery() -> Option<Result<(), String>> {
+    let lock_path = pending_update_lock_path();
+    let content = fs::read_to_string(&lock_path).ok()?;
+    let trimmed = content.trim();
+
+    if let Some(bak_str) = trimmed.strip_prefix("ROLLBACK_REQUIRED|") {
+        let bak_path = PathBuf::from(bak_str.trim());
+        let choice = msg_box(
+            "Pemulihan Backup Diperlukan — Sigita Display",
+            &format!(
+                "Update sebelumnya gagal rollback otomatis dan file backup versi stabil masih tersimpan di:\n{}\n\n\
+                 Update baru diblokir demi melindungi backup tersebut.\n\
+                 Pulihkan versi stabil dari backup sekarang?",
+                bak_path.display()
+            ),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if choice != IDYES {
+            return Some(Ok(()));
+        }
+
+        let target_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => return Some(Err(format!("Gagal membaca lokasi aplikasi: {e}"))),
+        };
+        signal_any_running_host_quit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && is_host_running() {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        match rollback_from_backup(&target_exe, &bak_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_dir_all(engine_cache_dir());
+                let _ = Command::new(&target_exe).spawn();
+                msg_box(
+                    "Pemulihan Berhasil — Sigita Display",
+                    "Versi stabil berhasil dipulihkan dari backup dan dijalankan ulang.",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                Some(Ok(()))
+            }
+            Err(e) => Some(Err(format!(
+                "Pemulihan backup gagal ({e}). File backup tetap dilindungi di:\n{}",
+                bak_path.display()
+            ))),
+        }
+    } else {
+        Some(Err(
+            "Ada transaksi update sebelumnya yang belum selesai (pending_update.lock aktif). Selesaikan atau restart aplikasi terlebih dahulu."
+                .to_string(),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadyAckStatus {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+/// Memvalidasi isi file readiness ack (`<token>|<version>|<pid>|<state>`) secara ketat:
+/// - Wajib cocok token, versi, dan PID yang masih hidup (`STILL_ACTIVE`).
+/// - Field ke-4 `<state>` WAJIB salah satu status sehat terverifikasi:
+///   `active`, `preview_primary`, `waiting_monitor`, `hidden`, `no_url`, `reconnecting`.
+/// - Status gagal (`browser_missing`, `webview_error`, dll) langsung mengembalikan `Failed` untuk rollback instan!
+pub fn evaluate_ready_ack_content(
+    content: &str,
+    expected_token: &str,
+    expected_version: &str,
+) -> ReadyAckStatus {
+    let mut parts = content.trim().split('|');
+    let Some(tok) = parts.next() else {
+        return ReadyAckStatus::Pending;
+    };
+    let Some(ver) = parts.next() else {
+        return ReadyAckStatus::Pending;
+    };
+    let Some(pid_str) = parts.next() else {
+        return ReadyAckStatus::Pending;
+    };
+    let Some(state) = parts.next() else {
+        return ReadyAckStatus::Failed("Format readiness ACK tidak menyertakan status komponen.".to_string());
+    };
+    if tok != expected_token || ver != expected_version {
+        return ReadyAckStatus::Pending;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return ReadyAckStatus::Failed("PID pada readiness ACK tidak valid.".to_string());
+    };
+    if !is_pid_alive(pid) {
+        return ReadyAckStatus::Failed("Proses Host baru sudah berhenti sebelum siap.".to_string());
+    }
+
+    match state {
+        "active" | "preview_primary" | "waiting_monitor" | "hidden" | "no_url" | "reconnecting" => {
+            ReadyAckStatus::Ready
+        }
+        "browser_missing" => {
+            ReadyAckStatus::Failed("Komponen browser Legacy gagal dibuka atau tidak ditemukan.".to_string())
+        }
+        "webview_error" => {
+            ReadyAckStatus::Failed("Komponen WebView2 gagal diinisialisasi.".to_string())
+        }
+        other => ReadyAckStatus::Failed(format!("Status kesiapan Host tidak valid: '{other}'.")),
+    }
+}
+
+#[cfg(test)]
 pub fn validate_ready_ack_content(
     content: &str,
     expected_token: &str,
     expected_version: &str,
 ) -> bool {
-    let mut parts = content.trim().split('|');
-    let Some(tok) = parts.next() else {
-        return false;
-    };
-    let Some(ver) = parts.next() else {
-        return false;
-    };
-    let Some(pid_str) = parts.next() else {
-        return false;
-    };
-    if tok != expected_token || ver != expected_version {
-        return false;
-    }
-    let Ok(pid) = pid_str.parse::<u32>() else {
-        return false;
-    };
-    is_pid_alive(pid)
+    evaluate_ready_ack_content(content, expected_token, expected_version) == ReadyAckStatus::Ready
 }
 
+/// Membuat lock transaksi secara EKSKLUSIF (`create_new(true)`).
+/// TIDAK PERNAH menimpa lock yang sudah ada (termasuk `ROLLBACK_REQUIRED`) sehingga backup sebelumnya 100% terlindungi!
 fn create_update_lock(lock_path: &Path, token: &str, target_exe: &Path) -> Result<(), String> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Gagal membuat folder transaksi {}: {e}", parent.display()))?;
     }
-    let mut f = File::create(lock_path)
-        .map_err(|e| format!("Gagal menulis {}: {e}", lock_path.display()))?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)
+        .map_err(|e| {
+            if lock_path.exists() {
+                "Transaksi update/rollback sebelumnya masih aktif (pending_update.lock). Selesaikan pemulihan terlebih dahulu."
+                    .to_string()
+            } else {
+                format!("Gagal membuat lock transaksi {}: {e}", lock_path.display())
+            }
+        })?;
     let body = format!("{token}|{}", target_exe.display());
     f.write_all(body.as_bytes())
         .map_err(|e| format!("Gagal menyimpan isi lock transaksi: {e}"))?;
@@ -1285,8 +1403,10 @@ fn wait_for_host_ready_ack(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(content) = fs::read_to_string(ack_path) {
-            if validate_ready_ack_content(&content, expected_token, expected_version) {
-                return true;
+            match evaluate_ready_ack_content(&content, expected_token, expected_version) {
+                ReadyAckStatus::Ready => return true,
+                ReadyAckStatus::Failed(_) => return false,
+                ReadyAckStatus::Pending => {}
             }
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -1306,7 +1426,12 @@ pub fn atomic_replace_keep_backup(
     let bak_path = sibling_with_suffix(target_exe, ".bak");
 
     let _ = fs::remove_file(&new_same_vol);
-    let _ = fs::remove_file(&bak_path);
+    if bak_path.exists() {
+        return Err(format!(
+            "File backup {} masih ada dari transaksi sebelumnya; menolak menghapus backup demi keamanan.",
+            bak_path.display()
+        ));
+    }
 
     // 1. Salin ke file .new di folder/volume yang SAMA dengan target_exe + flush ke disk!
     //    Jika komputer mati di tahap ini, target_exe asli 100% TIDAK TERSENTUH!
@@ -1523,36 +1648,94 @@ mod tests {
     }
 
     #[test]
-    fn readiness_ack_requires_matching_token_version_and_live_pid() {
+    fn readiness_ack_requires_matching_token_version_live_pid_and_healthy_state() {
         let my_pid = std::process::id();
-        let good = format!("tok-123|1.0.0|{my_pid}");
-        assert!(validate_ready_ack_content(&good, "tok-123", "1.0.0"));
+        assert!(validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|active"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|waiting_monitor"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|reconnecting"),
+            "tok-123",
+            "1.0.0"
+        ));
 
-        // Token salah, versi salah, atau PID tidak valid -> WAJIB ditolak
-        assert!(!validate_ready_ack_content(&good, "tok-other", "1.0.0"));
-        assert!(!validate_ready_ack_content(&good, "tok-123", "1.0.1"));
-        assert!(!validate_ready_ack_content("tok-123|1.0.0|0", "tok-123", "1.0.0"));
-        assert!(!validate_ready_ack_content("corrupted", "tok-123", "1.0.0"));
+        // Status error atau field ke-4 hilang WAJIB ditolak!
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|browser_missing"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|webview_error"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|checking"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            &format!("tok-other|1.0.0|{my_pid}|active"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.1|{my_pid}|active"),
+            "tok-123",
+            "1.0.0"
+        ));
+        assert!(!validate_ready_ack_content(
+            "tok-123|1.0.0|0|active",
+            "tok-123",
+            "1.0.0"
+        ));
     }
 
     #[test]
-    fn failed_rollback_keeps_lock_and_protects_backup_on_subsequent_startups() {
+    fn failed_rollback_keeps_lock_and_blocks_second_update_from_deleting_backup() {
         let tmp_dir =
             std::env::temp_dir().join(format!("sigita_failed_rb_lock_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
 
         let target = tmp_dir.join("sigita-display.exe");
+        let staged2 = tmp_dir.join("staged2.exe");
         let bak = sibling_with_suffix(&target, ".bak");
         let lock = tmp_dir.join("pending_update.lock");
 
         fs::write(&target, b"BROKEN_NEW").unwrap();
+        fs::write(&staged2, b"SECOND_UPDATE").unwrap();
         fs::write(&bak, b"GOOD_OLD_BACKUP").unwrap();
         create_update_lock(&lock, "tok-fail", &target).unwrap();
         fs::write(&lock, format!("ROLLBACK_REQUIRED|{}", bak.display())).unwrap();
 
-        // Startup berikutnya TIDAK BOLEH menghapus .bak selama ROLLBACK_REQUIRED lock ada!
+        // 1. Startup berikutnya TIDAK BOLEH menghapus .bak selama ROLLBACK_REQUIRED lock ada!
         cleanup_stale_update_artifacts_with_lock(&target, &lock);
+        assert!(bak.exists());
+        assert_eq!(fs::read(&bak).unwrap(), b"GOOD_OLD_BACKUP");
+
+        // 2. Mencoba update KEDUA saat ROLLBACK_REQUIRED aktif WAJIB ditolak & .bak tetap utuh!
+        let second_lock = create_update_lock(&lock, "second-update", &target);
+        assert!(second_lock.is_err());
+        assert!(fs::read_to_string(&lock).unwrap().starts_with("ROLLBACK_REQUIRED|"));
+
+        // 3. Bahkan atomic_replace_keep_backup menolak menghapus .bak yang masih ada!
+        let sha2 = sha256_file(&staged2).unwrap();
+        let second_swap = atomic_replace_keep_backup(&staged2, &target, &sha2);
+        assert!(second_swap.is_err());
         assert!(bak.exists());
         assert_eq!(fs::read(&bak).unwrap(), b"GOOD_OLD_BACKUP");
 

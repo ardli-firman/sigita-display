@@ -806,9 +806,22 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     TIMER_READY_ACK => {
                         let _ = KillTimer(Some(hwnd), TIMER_READY_ACK);
-                        // Konfirmasi siap hanya jika tidak sedang shutdown dan WebView2 init tidak fatal
-                        if !state.shutting_down && state.display.init_error().is_none() {
-                            write_update_ready_ack();
+                        if !state.shutting_down {
+                            if state.display.init_error().is_some() {
+                                write_update_ready_ack("webview_error");
+                            } else {
+                                let tag = match state.status.state {
+                                    DisplayStateKind::Active => "active",
+                                    DisplayStateKind::PreviewPrimary => "preview_primary",
+                                    DisplayStateKind::WaitingForSecondScreen => "waiting_monitor",
+                                    DisplayStateKind::Hidden => "hidden",
+                                    DisplayStateKind::NoUrl => "no_url",
+                                    DisplayStateKind::Reconnecting => "reconnecting",
+                                    DisplayStateKind::Connecting => "active",
+                                    DisplayStateKind::WebViewError => "webview_error",
+                                };
+                                write_update_ready_ack(tag);
+                            }
                         }
                     }
                     _ => {}
@@ -824,7 +837,7 @@ unsafe extern "system" fn host_wnd_proc(
     })
 }
 
-fn write_update_ready_ack() {
+fn write_update_ready_ack(state_tag: &str) {
     if let Ok(token) = std::env::var("SIGITA_UPDATE_READY_TOKEN") {
         let token = token.trim();
         if !token.is_empty() {
@@ -832,7 +845,7 @@ fn write_update_ready_ack() {
             let _ = std::fs::create_dir_all(&dir);
             let ack_path = dir.join("ready_ack.txt");
             let payload = format!(
-                "{token}|{}|{}",
+                "{token}|{}|{}|{state_tag}",
                 crate::app_info::APP_VERSION,
                 std::process::id()
             );

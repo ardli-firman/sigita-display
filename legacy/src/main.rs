@@ -63,6 +63,7 @@ struct LegacyHost {
     preview_on_primary: bool,
     startup_ready: bool,
     shutting_down: bool,
+    ready_ack_sent: bool,
     tray: TrayController,
     browser: BrowserDisplay,
     backdrop: StatusBackdrop,
@@ -75,6 +76,74 @@ impl LegacyHost {
         self.status_text = text.clone();
         self.tray.update_status(kind, &text);
         settings_wnd::update_status_banner(&text, self.preview_on_primary);
+        self.try_emit_ready_ack();
+    }
+
+    /// Mengirim readiness ACK ke updater HANYA ketika komponen aktual sudah terverifikasi:
+    /// - `Active` / `PreviewPrimary`: browser benar-benar hidup (`is_running()`).
+    /// - `WaitingForSecondScreen` / `Hidden` / `NoUrl` / `Reconnecting`: browser terdeteksi valid.
+    /// - `Connecting` (`Checking`): TUNGGU hasil probe & launch browser — jangan ACK prematur!
+    /// - `BrowserMissing` / launch gagal: kirim sinyal gagal `browser_missing` agar updater langsung rollback.
+    fn try_emit_ready_ack(&mut self) {
+        if self.ready_ack_sent || self.shutting_down {
+            return;
+        }
+        if std::env::var("SIGITA_UPDATE_READY_TOKEN").is_err() {
+            return;
+        }
+
+        let tag_opt = match self.status_kind {
+            DisplayStateKind::Connecting => None, // Masih checking/startup -> tunggu!
+            DisplayStateKind::BrowserMissing => Some("browser_missing"),
+            DisplayStateKind::Active => {
+                if self.browser.is_running() {
+                    Some("active")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+            DisplayStateKind::PreviewPrimary => {
+                if self.browser.is_running() {
+                    Some("preview_primary")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+            DisplayStateKind::WaitingForSecondScreen => {
+                if detect_browser(self.config.browser_path.as_deref()).is_some() {
+                    Some("waiting_monitor")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+            DisplayStateKind::Hidden => {
+                if detect_browser(self.config.browser_path.as_deref()).is_some() {
+                    Some("hidden")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+            DisplayStateKind::NoUrl => {
+                if detect_browser(self.config.browser_path.as_deref()).is_some() {
+                    Some("no_url")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+            DisplayStateKind::Reconnecting => {
+                // Server lokal offline bukan kegagalan binary/engine
+                if detect_browser(self.config.browser_path.as_deref()).is_some() {
+                    Some("reconnecting")
+                } else {
+                    Some("browser_missing")
+                }
+            }
+        };
+
+        if let Some(tag) = tag_opt {
+            self.ready_ack_sent = true;
+            write_update_ready_ack(tag);
+        }
     }
 
     /// Menyinkronkan display dengan pemisahan tegas antara:
@@ -427,6 +496,7 @@ fn main() {
         preview_on_primary: false,
         startup_ready: !need_delay,
         shutting_down: false,
+        ready_ack_sent: false,
         tray,
         browser: BrowserDisplay::new(),
         backdrop: StatusBackdrop::new(),
@@ -626,19 +696,7 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     TIMER_READY_ACK => {
                         KillTimer(hwnd, TIMER_READY_ACK);
-                        // Konfirmasi kesiapan hanya jika Host aktif sehat DAN komponen browser tersedia
-                        let browser_ok = host.status_kind != DisplayStateKind::BrowserMissing
-                            && detect_browser(host.config.browser_path.as_deref()).is_some();
-                        if !host.shutting_down && browser_ok {
-                            let state_tag = match host.status_kind {
-                                DisplayStateKind::Active | DisplayStateKind::PreviewPrimary => {
-                                    "active"
-                                }
-                                DisplayStateKind::WaitingForSecondScreen => "waiting_monitor",
-                                _ => "ready",
-                            };
-                            write_update_ready_ack(state_tag);
-                        }
+                        host.try_emit_ready_ack();
                     }
                     _ => {}
                 }
