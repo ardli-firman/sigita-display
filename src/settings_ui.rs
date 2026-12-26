@@ -192,6 +192,16 @@ impl SettingsView {
         let latest_status = fetch_live_status();
         if latest_status.display_enabled != prev_enabled {
             self.config.display_enabled = latest_status.display_enabled;
+            // Jika emergency hide memadamkan display saat dialog konfirmasi Preview terbuka, batalkan modalnya!
+            if !latest_status.display_enabled
+                && self
+                    .modal
+                    .as_ref()
+                    .map(|m| m.confirm_preview)
+                    .unwrap_or(false)
+            {
+                self.modal = None;
+            }
         }
         let new_hidden_save_err = latest_status.state == DisplayStateKind::Hidden
             && latest_status.last_error.is_some()
@@ -313,38 +323,49 @@ impl SettingsView {
             return;
         }
 
-        if let Err(e) = autostart::set_autostart(self.config.auto_start) {
-            self.show_modal(
-                ModalTone::Warning,
-                "Peringatan Auto-Start Windows",
-                format!("Konfigurasi tersimpan, tetapi sinkronisasi HKCU Auto-Start gagal: {e}"),
-                Some(window),
-                cx,
-            );
-            return;
-        }
+        let autostart_err = autostart::set_autostart(self.config.auto_start)
+            .err()
+            .map(|e| format!("{e:#}"));
 
         match instance::send_command(&IpcCommand::ApplyConfig) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.show_modal(
-                    ModalTone::Success,
-                    "Pengaturan Tersimpan & Diterapkan",
-                    format!(
-                        "Konfigurasi berhasil disimpan dan diterapkan ke layar antrian.\nStatus saat ini: {}",
-                        self.status.status_text
-                    ),
-                    Some(window),
-                    cx,
-                );
+                if let Some(err) = autostart_err {
+                    self.show_modal(
+                        ModalTone::Warning,
+                        "Konfigurasi Diterapkan (Peringatan Auto-Start)",
+                        format!(
+                            "Konfigurasi berhasil disimpan & diterapkan ke layar antrian, tetapi sinkronisasi HKCU Auto-Start gagal ({err}).\nStatus saat ini: {}",
+                            self.status.status_text
+                        ),
+                        Some(window),
+                        cx,
+                    );
+                } else {
+                    self.show_modal(
+                        ModalTone::Success,
+                        "Pengaturan Tersimpan & Diterapkan",
+                        format!(
+                            "Konfigurasi berhasil disimpan dan diterapkan ke layar antrian.\nStatus saat ini: {}",
+                            self.status.status_text
+                        ),
+                        Some(window),
+                        cx,
+                    );
+                }
             }
-            Err(_) => {
+            Err(ipc_err) => {
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+                let extra = autostart_err
+                    .map(|e| format!("\nPeringatan Auto-Start: {e}"))
+                    .unwrap_or_default();
                 self.show_modal(
                     ModalTone::Warning,
-                    "Pengaturan Tersimpan",
-                    "Pengaturan tersimpan di disk. Jalankan Sigita Display Host di System Tray untuk menampilkan layar antrian.",
+                    "Pengaturan Tersimpan (Host Belum Merespons)",
+                    format!(
+                        "Pengaturan tersimpan di disk, tetapi gagal dikirim ke Host ({ipc_err}). Jalankan Sigita Display di System Tray agar perubahan aktif.{extra}"
+                    ),
                     Some(window),
                     cx,
                 );
@@ -421,17 +442,41 @@ impl SettingsView {
                 );
                 return;
             }
-            let _ = autostart::set_autostart(self.config.auto_start);
-            let _ = instance::send_command(&IpcCommand::ApplyConfig);
+            let autostart_err = autostart::set_autostart(self.config.auto_start)
+                .err()
+                .map(|e| format!("{e:#}"));
+
+            // Wajib pastikan Host menerima ApplyConfig sebelum membuka Preview agar tidak tampil URL lama!
+            if let Err(ipc_err) = instance::send_command(&IpcCommand::ApplyConfig) {
+                self.show_modal(
+                    ModalTone::Error,
+                    "Gagal Menerapkan Konfigurasi ke Host",
+                    format!(
+                        "Konfigurasi tersimpan di disk, tetapi gagal diterapkan ke Host ({ipc_err}). Preview dibatalkan agar tidak menampilkan URL/pengaturan lama."
+                    ),
+                    Some(window),
+                    cx,
+                );
+                return;
+            }
             self.status = fetch_live_status();
             self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
 
+            let autostart_note = autostart_err
+                .as_ref()
+                .map(|e| format!("\nCatatan: Sinkronisasi Auto-Start HKCU gagal ({e})."))
+                .unwrap_or_default();
+
             let (tone, title, msg) = if let Some(hk) = self.status.emergency_hotkey.clone() {
                 (
-                    ModalTone::Info,
+                    if autostart_err.is_some() {
+                        ModalTone::Warning
+                    } else {
+                        ModalTone::Info
+                    },
                     "Siap Tampilkan Preview di Layar Utama".to_string(),
                     format!(
-                        "Pengaturan telah disimpan (Always on Top: {}).\nSetelah klik 'Tampilkan Preview', website antrian tampil penuh di Layar Utama.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview.",
+                        "Pengaturan telah disimpan & diterapkan (Always on Top: {}).\nSetelah klik 'Tampilkan Preview', website antrian tampil penuh di Layar Utama.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview.{autostart_note}",
                         if self.config.always_on_top { "ON" } else { "OFF" }
                     ),
                 )
@@ -445,7 +490,7 @@ impl SettingsView {
                     ModalTone::Warning,
                     "Peringatan: Pintasan Global Tidak Terdaftar".to_string(),
                     format!(
-                        "Pengaturan telah disimpan, tetapi pintasan darurat global tidak tersedia di sesi Windows ini.{extra}\nGunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup Preview."
+                        "Pengaturan telah disimpan & diterapkan, tetapi pintasan darurat global tidak tersedia di sesi Windows ini.{extra}\nGunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup Preview.{autostart_note}"
                     ),
                 )
             };

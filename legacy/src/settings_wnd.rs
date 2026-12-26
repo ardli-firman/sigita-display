@@ -16,9 +16,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
     BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_NUMBER, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, ES_NUMBER, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_OKCANCEL, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::autostart::{self, to_wide_null};
@@ -67,10 +68,22 @@ struct SettingsDialogState {
     monitors: Vec<MonitorInfo>,
     preview_on_primary: bool,
     emergency_hotkey: Option<String>,
+    emergency_hide_gen: u64,
 }
 
 thread_local! {
     static DIALOG_STATE: RefCell<Option<SettingsDialogState>> = const { RefCell::new(None) };
+}
+
+pub fn notify_emergency_hide() {
+    DIALOG_STATE.with(|s| {
+        if let Ok(mut b) = s.try_borrow_mut() {
+            if let Some(ref mut st) = *b {
+                st.emergency_hide_gen = st.emergency_hide_gen.wrapping_add(1);
+                st.preview_on_primary = false;
+            }
+        }
+    });
 }
 
 pub fn show_modal_notice(title: &str, body: &str, is_error: bool) {
@@ -165,6 +178,7 @@ pub fn open_or_focus_settings(
                 monitors: Vec::new(),
                 preview_on_primary,
                 emergency_hotkey: emergency_hotkey.map(|v| v.to_string()),
+                emergency_hide_gen: 0,
             });
         }
     });
@@ -561,6 +575,25 @@ fn show_msg(hwnd: HWND, title: &str, body: &str, is_error: bool) {
     }
 }
 
+fn confirm_msg(hwnd: HWND, title: &str, body: &str, is_warning: bool) -> bool {
+    let t = to_wide_null(title);
+    let b = to_wide_null(body);
+    let res = unsafe {
+        MessageBoxW(
+            hwnd,
+            b.as_ptr(),
+            t.as_ptr(),
+            MB_OKCANCEL
+                | if is_warning {
+                    MB_ICONWARNING
+                } else {
+                    MB_ICONINFORMATION
+                },
+        )
+    };
+    res == IDOK
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -612,29 +645,51 @@ unsafe extern "system" fn settings_wnd_proc(
                     );
                 }
                 ID_BTN_PREVIEW => {
-                    let (is_currently_preview, hotkey) = DIALOG_STATE.with(|s| {
+                    let (is_currently_preview, hotkey, hide_gen_before) = DIALOG_STATE.with(|s| {
                         s.try_borrow()
                             .ok()
                             .and_then(|b| {
-                                b.as_ref()
-                                    .map(|d| (d.preview_on_primary, d.emergency_hotkey.clone()))
+                                b.as_ref().map(|d| {
+                                    (
+                                        d.preview_on_primary,
+                                        d.emergency_hotkey.clone(),
+                                        d.emergency_hide_gen,
+                                    )
+                                })
                             })
-                            .unwrap_or((false, None))
+                            .unwrap_or((false, None, 0))
                     });
                     if !is_currently_preview {
                         if !save_form_and_apply(hwnd) {
                             return 0;
                         }
-                        // Tampilkan modal instruksi keluar SEBELUM Preview menutupi layar
-                        // agar MessageBoxW tidak pernah tertimbun di balik layar Preview fullscreen!
-                        let body = match hotkey {
-                            Some(hk) => format!(
-                                "Pengaturan telah disimpan.\nSetelah Anda klik OK, Preview akan ditampilkan penuh di Layar Utama.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview."
+                        // Gunakan MB_OKCANCEL agar menutup dialog via X / Alt+F4 / Batal TIDAK membuka Preview!
+                        // Sekaligus batalkan jika emergency hide sempat terpicu selama dialog terbuka.
+                        let (is_warn, body) = match hotkey {
+                            Some(hk) => (
+                                false,
+                                format!(
+                                    "Pengaturan telah disimpan.\nKlik OK untuk menampilkan Preview penuh di Layar Utama, atau Batal untuk membatalkan.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview."
+                                ),
                             ),
-                            None => "Pengaturan telah disimpan.\nPeringatan: Pintasan darurat global tidak terdaftar, sehingga Always on Top dinonaktifkan otomatis selama Preview.\nSetelah klik OK, gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup Preview.".to_string(),
+                            None => (
+                                true,
+                                "Pengaturan telah disimpan.\nPeringatan: Pintasan darurat global tidak terdaftar, sehingga Always on Top dinonaktifkan otomatis selama Preview.\nKlik OK untuk lanjut Preview (tutup lewat Alt+F4, Alt+Tab, atau System Tray), atau Batal.".to_string(),
+                            ),
                         };
-                        show_msg(hwnd, "Siap Tampilkan Preview Layar Utama", &body, false);
-                        if host_hwnd != 0 {
+                        let confirmed = confirm_msg(
+                            hwnd,
+                            "Konfirmasi Preview Layar Utama",
+                            &body,
+                            is_warn,
+                        );
+                        let hide_gen_after = DIALOG_STATE.with(|s| {
+                            s.try_borrow()
+                                .ok()
+                                .and_then(|b| b.as_ref().map(|d| d.emergency_hide_gen))
+                                .unwrap_or(hide_gen_before)
+                        });
+                        if confirmed && hide_gen_after == hide_gen_before && host_hwnd != 0 {
                             PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
                         }
                     } else {

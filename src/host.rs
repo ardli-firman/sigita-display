@@ -41,8 +41,7 @@ use crate::tray::{
 const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
 pub const SETTINGS_WINDOW_TITLE: &str = "Pengaturan — Sigita Display";
 pub const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
-pub const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+F12";
-const VK_F12: u32 = 0x7B;
+pub const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+H";
 
 const WM_APP_IPC_WAKE: u32 = 0x8000 + 30;
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
@@ -581,7 +580,7 @@ impl HostState {
         self.sync_display_and_status(true);
     }
 
-    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+F12`):
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+H`):
     /// 1. Sembunyikan display terlebih dahulu agar layar petugas langsung bebas seketika,
     /// 2. Simpan `display_enabled = false` ke disk dan laporkan jika penyimpanan gagal,
     /// 3. Buka jendela Pengaturan ke depan layar.
@@ -856,7 +855,8 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
     let need_startup_delay = is_autostart && config.startup_delay_secs > 0;
     let should_open_settings = !is_autostart || !config.has_valid_url();
 
-    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+F12 bila gagal
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+H bila gagal
+    // (hindari VK_F12 karena dicadangkan Windows untuk debugger).
     let registered_hotkey = unsafe {
         match RegisterHotKey(
             Some(hwnd),
@@ -876,7 +876,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
                     Some(hwnd),
                     HOTKEY_EMERGENCY_HIDE,
                     MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                    VK_F12,
+                    b'H' as u32,
                 ) {
                     Ok(()) => {
                         tracing::info!(

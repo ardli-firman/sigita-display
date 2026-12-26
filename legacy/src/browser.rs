@@ -311,6 +311,7 @@ pub struct BrowserDisplay {
     process_handle: HANDLE,
     process_pid: u32,
     browser_hwnd: HWND,
+    window_ever_seen: bool,
     active_url: String,
     active_browser: Option<PathBuf>,
     last_monitor: Option<MonitorInfo>,
@@ -324,6 +325,7 @@ impl BrowserDisplay {
             process_handle: 0,
             process_pid: 0,
             browser_hwnd: 0,
+            window_ever_seen: false,
             active_url: String::new(),
             active_browser: None,
             last_monitor: None,
@@ -334,9 +336,16 @@ impl BrowserDisplay {
     pub fn is_running(&mut self) -> bool {
         if self.browser_hwnd != 0 && unsafe { IsWindow(self.browser_hwnd) != 0 } {
             if self.hwnd_belongs_to_us(self.browser_hwnd) {
+                self.window_ever_seen = true;
                 return true;
             }
             self.browser_hwnd = 0;
+        }
+
+        if let Some(hwnd) = self.find_owned_browser_window() {
+            self.browser_hwnd = hwnd;
+            self.window_ever_seen = true;
+            return true;
         }
 
         if self.process_handle != 0 {
@@ -352,12 +361,28 @@ impl BrowserDisplay {
             self.process_pid = 0;
         }
 
+        false
+    }
+
+    /// Mendeteksi kondisi saat jendela browser yang sebelumnya sudah tampil kini telah ditutup
+    /// oleh user (mis. Alt+F4), walaupun proses background Chromium masih sempat hidup sesaat.
+    pub fn window_closed_by_user(&mut self) -> bool {
+        if !self.window_ever_seen {
+            return false;
+        }
+        if self.browser_hwnd != 0
+            && unsafe { IsWindow(self.browser_hwnd) != 0 }
+            && unsafe { IsWindowVisible(self.browser_hwnd) != 0 }
+            && self.hwnd_belongs_to_us(self.browser_hwnd)
+        {
+            return false;
+        }
         if let Some(hwnd) = self.find_owned_browser_window() {
             self.browser_hwnd = hwnd;
-            return true;
+            return false;
         }
-
-        false
+        self.browser_hwnd = 0;
+        true
     }
 
     pub fn current_url(&self) -> &str {
@@ -403,6 +428,7 @@ impl BrowserDisplay {
         self.process_handle = proc_handle;
         self.process_pid = proc_pid;
         self.browser_hwnd = 0;
+        self.window_ever_seen = false;
         self.active_url = url.to_string();
         self.active_browser = Some(browser_exe.to_path_buf());
         self.last_monitor = Some(monitor.clone());
@@ -428,6 +454,7 @@ impl BrowserDisplay {
         }
 
         if self.browser_hwnd != 0 {
+            self.window_ever_seen = true;
             pin_hwnd_no_activate(
                 self.browser_hwnd,
                 monitor,
@@ -481,6 +508,7 @@ impl BrowserDisplay {
         }
         self.process_pid = 0;
         self.browser_hwnd = 0;
+        self.window_ever_seen = false;
         self.last_monitor = None;
     }
 }
@@ -650,5 +678,19 @@ mod tests {
         let res = spawn_process_in_job(&tmp, &[], &job);
         let _ = std::fs::remove_file(&tmp);
         assert!(res.is_err(), "File non-PE wajib gagal di spawn_process_in_job");
+    }
+
+    #[test]
+    fn browser_window_closed_detection_distinguishes_unseen_vs_closed() {
+        let mut bd = BrowserDisplay::new();
+        // Belum pernah tampil -> tidak dianggap ditutup user (sedang startup)
+        assert!(!bd.window_closed_by_user());
+        // Setelah pernah terlihat lalu HWND sudah tidak ada -> terdeteksi ditutup user
+        bd.window_ever_seen = true;
+        bd.browser_hwnd = 0;
+        assert!(bd.window_closed_by_user());
+        bd.stop();
+        assert!(!bd.window_ever_seen);
+        assert!(!bd.window_closed_by_user());
     }
 }

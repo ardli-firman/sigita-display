@@ -54,8 +54,7 @@ const TIMER_READY_ACK: usize = 5;
 
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
 const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
-const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+F12";
-const VK_F12: u32 = 0x7B;
+const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+H";
 
 fn apply_emergency_hide_config(config: &mut AppConfig, preview_on_primary: &mut bool) {
     *preview_on_primary = false;
@@ -399,7 +398,8 @@ impl LegacyHost {
             "Pintasan darurat ({hk_label}) ditekan! Menyembunyikan display & membuka Pengaturan."
         ));
 
-        // 1. Sembunyikan layar dulu sebelum disk I/O
+        // 1. Sembunyikan layar dulu sebelum disk I/O + tandai agar dialog Preview tertunda dibatalkan
+        settings_wnd::notify_emergency_hide();
         apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
         self.sync_display(false, false);
 
@@ -584,7 +584,8 @@ fn main() {
     let need_delay = is_autostart && config.startup_delay_secs > 0;
     let should_open_settings = !is_autostart || !config.has_valid_url();
 
-    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+F12 (Win7 SP1 / Win10 / Win11)
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+H (Win7 SP1 / Win10 / Win11)
+    // (hindari VK_F12 karena dicadangkan Windows untuk debugger).
     let registered_hotkey = unsafe {
         if RegisterHotKey(
             hwnd,
@@ -605,7 +606,7 @@ fn main() {
                 hwnd,
                 HOTKEY_EMERGENCY_HIDE,
                 MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                VK_F12,
+                b'H' as u32,
             ) != 0
             {
                 logger::info(&format!(
@@ -847,7 +848,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 &host.config,
                                 host.preview_on_primary,
                             ) {
-                                if host.browser.is_running() {
+                                if host.browser.is_running() && !host.browser.window_closed_by_user() {
                                     let force_zorder =
                                         !host.preview_on_primary && !overlay::is_identify_active();
                                     let eff_topmost = effective_always_on_top(
@@ -861,14 +862,17 @@ unsafe extern "system" fn host_wnd_proc(
                                         force_zorder,
                                     );
                                 } else if host.preview_on_primary {
-                                    // User menutup browser Preview secara manual (mis. Alt+F4):
-                                    // JANGAN respawn terus-menerus ke Layar Utama; matikan Preview & buka Pengaturan.
-                                    logger::info("Browser Preview ditutup oleh user; menonaktifkan Preview Layar Utama.");
+                                    // User menutup browser Preview secara manual (mis. Alt+F4),
+                                    // termasuk jika proses background Chromium sempat tersisa:
+                                    // hentikan Job Object, matikan Preview & buka Pengaturan.
+                                    logger::info("Jendela browser Preview ditutup oleh user; menonaktifkan Preview Layar Utama.");
+                                    host.browser.stop();
                                     host.preview_on_primary = false;
                                     host.sync_display(false, false);
                                     host.open_settings();
                                 } else {
-                                    // Browser layar kedua sempat tertutup -> hidupkan ulang otomatis tanpa reset health
+                                    // Jendela browser layar kedua sempat tertutup -> bersihkan proses sisa & hidupkan ulang
+                                    host.browser.stop();
                                     host.sync_display(false, false);
                                 }
                             }
