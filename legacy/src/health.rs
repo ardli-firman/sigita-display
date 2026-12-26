@@ -221,15 +221,58 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
         );
     }
 
-    let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
-        Ok(0) => HealthResult::Unhealthy("Server menutup koneksi tanpa respons".to_string()),
-        Ok(n) => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            evaluate_http_response_head(&head)
+    let mut collected = Vec::with_capacity(256);
+    let mut chunk = [0u8; 256];
+    let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+
+    loop {
+        if std::time::Instant::now() >= deadline {
+            if collected.is_empty() {
+                return HealthResult::Unhealthy("Waktu respons server habis (Timeout)".to_string());
+            }
+            break;
         }
-        Err(_) => HealthResult::Unhealthy("Waktu respons server habis (Timeout)".to_string()),
+        let rem = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(50));
+        let _ = stream.set_read_timeout(Some(rem));
+
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(512usize.saturating_sub(collected.len()));
+                collected.extend_from_slice(&chunk[..take]);
+                if collected.contains(&b'\n') || collected.len() >= 512 {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if collected.is_empty() {
+                    return HealthResult::Unhealthy(
+                        "Waktu respons server habis (Timeout)".to_string(),
+                    );
+                }
+                break;
+            }
+            Err(_) => {
+                if collected.is_empty() {
+                    return HealthResult::Unhealthy(
+                        "Koneksi ke server terputus saat membaca respons".to_string(),
+                    );
+                }
+                break;
+            }
+        }
     }
+
+    if collected.is_empty() {
+        return HealthResult::Unhealthy("Server menutup koneksi tanpa respons".to_string());
+    }
+    let head = String::from_utf8_lossy(&collected);
+    evaluate_http_response_head(&head)
 }
 
 /// Evaluasi ketat baris status HTTP:
@@ -473,5 +516,68 @@ mod tests {
             "/antrian/loket1"
         );
         assert_eq!(extract_http_path("http://192.168.1.10:8080"), "/");
+    }
+
+    #[test]
+    fn handles_split_tcp_http_status_line_correctly() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = conn.read(&mut req_buf);
+                let _ = conn.write_all(b"HTTP/1.1 ");
+                let _ = conn.flush();
+                thread::sleep(Duration::from_millis(100));
+                let _ = conn.write_all(b"200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                let _ = conn.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/antrian");
+        let res = check_url_health(&url);
+        let _ = server.join();
+        assert_eq!(res, HealthResult::Healthy);
+    }
+
+    #[test]
+    fn monitor_transitions_checking_to_healthy_without_looping() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = conn.read(&mut req_buf);
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+                let _ = conn.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/antrian");
+        let monitor = HealthMonitor::start(0);
+        monitor.set_target(Some(url.clone()), 5, false);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if monitor.current_result() == HealthResult::Healthy {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(monitor.current_result(), HealthResult::Healthy);
+
+        // Memanggil set_target ulang dengan force_recheck=false (seperti saat WM_APP_HEALTH_UPDATE)
+        // WAJIB mempertahankan status Healthy dan TIDAK kembali ke Checking!
+        monitor.set_target(Some(url), 5, false);
+        assert_eq!(monitor.current_result(), HealthResult::Healthy);
+
+        monitor.stop();
+        let _ = server.join();
     }
 }

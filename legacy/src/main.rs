@@ -46,6 +46,7 @@ const TIMER_STARTUP_DELAY: usize = 1;
 const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_WATCHDOG: usize = 3;
 const TIMER_RECONNECT: usize = 4;
+const TIMER_READY_ACK: usize = 5;
 
 thread_local! {
     static HOST: RefCell<Option<LegacyHost>> = const { RefCell::new(None) };
@@ -76,7 +77,10 @@ impl LegacyHost {
         settings_wnd::update_status_banner(&text, self.preview_on_primary);
     }
 
-    fn sync_display(&mut self, force_restart: bool) {
+    /// Menyinkronkan display dengan pemisahan tegas antara:
+    /// - `force_restart_browser`: buka/restart browser dengan hasil health yang sudah ada,
+    /// - `force_recheck_health`: minta background worker mengulang probe jaringan (`Checking`).
+    fn sync_display(&mut self, force_restart_browser: bool, force_recheck_health: bool) {
         if self.shutting_down {
             return;
         }
@@ -149,12 +153,11 @@ impl LegacyHost {
         };
 
         apply_prevent_sleep(self.config.prevent_sleep);
-        // 100% NON-BLOCKING: tidak pernah melakukan network I/O di UI thread!
-        // Background HealthMonitor langsung bangun via Condvar dan mengirim WM_APP_HEALTH_UPDATE.
+        // 100% NON-BLOCKING: hanya reset ke `Checking` bila URL berubah atau diminta eksplisit (`force_recheck_health`).
         self.health.set_target(
             Some(valid_url.clone()),
             self.config.retry_interval_secs,
-            force_restart && !self.browser.is_running(),
+            force_recheck_health,
         );
 
         match self.health.current_result() {
@@ -184,7 +187,7 @@ impl LegacyHost {
         let url_changed = self.browser.current_url() != valid_url;
         let running = self.browser.is_running();
 
-        if force_restart || url_changed || !running {
+        if force_restart_browser || url_changed || !running {
             self.cancel_reconnect();
             self.backdrop.hide();
             match self.browser.launch(
@@ -274,19 +277,19 @@ impl LegacyHost {
     fn handle_menu_cmd(&mut self, cmd: u32) {
         match cmd {
             MENU_OPEN_SETTINGS => self.open_settings(),
-            MENU_RELOAD => self.sync_display(true),
+            MENU_RELOAD => self.sync_display(true, true),
             MENU_TOGGLE_DISPLAY => {
                 self.config.display_enabled = !self.config.display_enabled;
                 if !self.config.display_enabled {
                     self.preview_on_primary = false;
                 }
                 let _ = self.config.save();
-                self.sync_display(false);
+                self.sync_display(false, false);
             }
             MENU_IDENTIFY_SCREENS => overlay::show_identify_overlays(),
             MENU_PREVIEW_PRIMARY => {
                 self.preview_on_primary = !self.preview_on_primary;
-                self.sync_display(false);
+                self.sync_display(false, false);
             }
             MENU_CHECK_UPDATE => launch_manual_updater(),
             MENU_QUIT => self.shutdown(),
@@ -307,6 +310,7 @@ impl LegacyHost {
             KillTimer(self.hwnd, TIMER_STARTUP_DELAY);
             KillTimer(self.hwnd, TIMER_DISPLAY_DEBOUNCE);
             KillTimer(self.hwnd, TIMER_WATCHDOG);
+            KillTimer(self.hwnd, TIMER_READY_ACK);
         }
         self.health.stop();
         settings_wnd::destroy_settings_if_open();
@@ -316,6 +320,23 @@ impl LegacyHost {
         self.tray.remove();
         unsafe {
             PostQuitMessage(0);
+        }
+    }
+}
+
+fn write_update_ready_ack() {
+    if let Ok(token) = std::env::var("SIGITA_UPDATE_READY_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            let dir = config::local_data_dir().join("updates");
+            let _ = std::fs::create_dir_all(&dir);
+            let ack_path = dir.join("ready_ack.txt");
+            let payload = format!(
+                "{token}|{}|{}",
+                config::APP_VERSION,
+                std::process::id()
+            );
+            let _ = std::fs::write(ack_path, payload);
         }
     }
 }
@@ -412,7 +433,7 @@ fn main() {
         health,
     };
 
-    host.sync_display(true);
+    host.sync_display(true, false);
 
     if need_delay {
         let delay_ms = host.config.startup_delay_secs.clamp(1, 60) * 1000;
@@ -424,6 +445,10 @@ fn main() {
     // Watchdog 2.5 detik: cek perubahan topologi monitor & jaga posisi tanpa mencuri fokus
     unsafe {
         SetTimer(hwnd, TIMER_WATCHDOG, 2500, None);
+        // Konfirmasi kesiapan startup (khusus saat diluncurkan oleh updater) setelah message loop aktif 250ms
+        if std::env::var("SIGITA_UPDATE_READY_TOKEN").is_ok() {
+            SetTimer(hwnd, TIMER_READY_ACK, 250, None);
+        }
     }
 
     if should_open_settings {
@@ -519,14 +544,14 @@ unsafe extern "system" fn host_wnd_proc(
                 0
             }
             WM_APP_HEALTH_UPDATE => {
-                // Status kesehatan server/LAN berubah (putus atau pulih) -> sinkronkan display
+                // Status kesehatan server/LAN berubah (putus atau pulih) -> JANGAN reset ke Checking lagi!
                 let recovered = matches!(host.health.current_result(), HealthResult::Healthy);
-                host.sync_display(recovered);
+                host.sync_display(recovered, false);
                 0
             }
             WM_SETTINGS_APPLIED => {
                 host.config = AppConfig::load();
-                host.sync_display(true);
+                host.sync_display(true, true);
                 0
             }
             WM_SETTINGS_IDENTIFY => {
@@ -535,11 +560,11 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_SETTINGS_PREVIEW_TOGGLE => {
                 host.preview_on_primary = !host.preview_on_primary;
-                host.sync_display(false);
+                host.sync_display(false, false);
                 0
             }
             WM_SETTINGS_RELOAD => {
-                host.sync_display(true);
+                host.sync_display(true, true);
                 0
             }
             WM_SETTINGS_UNINSTALL => {
@@ -566,17 +591,17 @@ unsafe extern "system" fn host_wnd_proc(
                     TIMER_STARTUP_DELAY => {
                         KillTimer(hwnd, TIMER_STARTUP_DELAY);
                         host.startup_ready = true;
-                        host.sync_display(true);
+                        host.sync_display(true, false);
                     }
                     TIMER_DISPLAY_DEBOUNCE => {
                         KillTimer(hwnd, TIMER_DISPLAY_DEBOUNCE);
-                        host.sync_display(false);
+                        host.sync_display(false, false);
                     }
                     TIMER_WATCHDOG => {
                         let latest = enumerate_monitors();
                         let sig = topology_signature(&latest);
                         if sig != host.last_topology_sig {
-                            host.sync_display(false);
+                            host.sync_display(false, false);
                         } else if host.status_kind == DisplayStateKind::Active
                             || host.status_kind == DisplayStateKind::PreviewPrimary
                         {
@@ -589,15 +614,19 @@ unsafe extern "system" fn host_wnd_proc(
                                     host.browser
                                         .enforce_monitor_bounds(&mon, host.config.always_on_top);
                                 } else {
-                                    // Browser sempat tertutup -> hidupkan ulang otomatis
-                                    host.sync_display(false);
+                                    // Browser sempat tertutup -> hidupkan ulang otomatis tanpa reset health
+                                    host.sync_display(false, false);
                                 }
                             }
                         }
                     }
                     TIMER_RECONNECT => {
                         KillTimer(hwnd, TIMER_RECONNECT);
-                        host.sync_display(true);
+                        host.sync_display(true, true);
+                    }
+                    TIMER_READY_ACK => {
+                        KillTimer(hwnd, TIMER_READY_ACK);
+                        write_update_ready_ack();
                     }
                     _ => {}
                 }

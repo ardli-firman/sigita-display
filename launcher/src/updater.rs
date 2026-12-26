@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, STILL_ACTIVE, WPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, WHITE_BRUSH};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, PeekMessageW,
     RegisterClassW, SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
@@ -1045,8 +1047,28 @@ fn run_check_and_stage_flow() -> Result<(), String> {
     Ok(())
 }
 
+fn updates_dir() -> PathBuf {
+    local_data_dir().join("updates")
+}
+
+fn pending_update_lock_path() -> PathBuf {
+    updates_dir().join("pending_update.lock")
+}
+
+fn ready_ack_path() -> PathBuf {
+    updates_dir().join("ready_ack.txt")
+}
+
 /// Membersihkan sisa file `.new` / `.bak` dari update sebelumnya pada startup normal.
+/// PENTING: TIDAK PERNAH menghapus `.bak` selama `pending_update.lock` aktif (transaksi update sedang berlangsung)!
 pub fn cleanup_stale_update_artifacts(current_exe: &Path) {
+    cleanup_stale_update_artifacts_with_lock(current_exe, &pending_update_lock_path());
+}
+
+pub fn cleanup_stale_update_artifacts_with_lock(current_exe: &Path, lock_path: &Path) {
+    if lock_path.exists() {
+        return;
+    }
     let new_path = sibling_with_suffix(current_exe, ".new");
     let bak_path = sibling_with_suffix(current_exe, ".bak");
     let _ = fs::remove_file(new_path);
@@ -1059,9 +1081,60 @@ fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+/// Memvalidasi isi file readiness ack (`<token>|<version>|<pid>`) yang ditulis oleh Host baru
+/// setelah Tray + Display + Win32 message loop aktif.
+pub fn validate_ready_ack_content(
+    content: &str,
+    expected_token: &str,
+    expected_version: &str,
+) -> bool {
+    let mut parts = content.trim().split('|');
+    let Some(tok) = parts.next() else {
+        return false;
+    };
+    let Some(ver) = parts.next() else {
+        return false;
+    };
+    let Some(pid_str) = parts.next() else {
+        return false;
+    };
+    if tok != expected_token || ver != expected_version {
+        return false;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    is_pid_alive(pid)
+}
+
+fn generate_update_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("upd-{}-{nanos}", std::process::id())
+}
+
 /// Dijalankan oleh binary BARU (dari folder staging) untuk mengganti `target_exe` secara atomik
-/// pada volume yang sama (`ReplaceFileW`), mempertahankan `.bak` sampai Host baru TERKONFIRMASI hidup,
-/// dan melakukan ROLLBACK OTOMATIS jika gagal start!
+/// pada volume yang sama (`ReplaceFileW`), mempertahankan `.bak` di balik `pending_update.lock`
+/// sampai Host baru mengirim readiness ack (`token|version|live_pid`), dan melakukan ROLLBACK OTOMATIS
+/// jika gagal start!
 pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     let staged_self = match std::env::current_exe() {
         Ok(p) => p,
@@ -1077,6 +1150,15 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
         return;
     };
 
+    let _ = fs::create_dir_all(updates_dir());
+    let lock_path = pending_update_lock_path();
+    let ack_path = ready_ack_path();
+    let token = generate_update_token();
+
+    // Pasang lock transaksi SEBELUM swap agar startup launcher baru TIDAK menghapus .bak!
+    let _ = fs::write(&lock_path, format!("{token}|{}", target_exe.display()));
+    let _ = fs::remove_file(&ack_path);
+
     // 1. Minta Host daemon (Modern maupun Legacy) berhenti bersih
     signal_any_running_host_quit();
     let deadline = Instant::now() + Duration::from_secs(7);
@@ -1088,10 +1170,11 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     }
     std::thread::sleep(Duration::from_millis(500));
 
-    // 2. Lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi hidup!)
+    // 2. Lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi siap!)
     let bak_path = match atomic_replace_keep_backup(&staged_self, target_exe, exp_sha) {
         Ok(bak) => bak,
         Err(err) => {
+            let _ = fs::remove_file(&lock_path);
             let _ = Command::new(target_exe).spawn();
             msg_box(
                 "Sigita Display — Update Dibatalkan (Aman)",
@@ -1107,26 +1190,53 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     // Bersihkan cache engine versi lama agar launcher mengekstrak engine versi baru
     let _ = fs::remove_dir_all(engine_cache_dir());
 
-    // 3. Jalankan binary baru di lokasi asli & VERIFIKASI Host benar-benar berhasil hidup!
-    let launch_confirmed = match Command::new(target_exe).spawn() {
-        Ok(_) => wait_for_host_ready(Duration::from_secs(10)),
+    // 3. Jalankan binary baru dengan token verifikasi & tunggu readiness ack dari Host baru!
+    let launch_confirmed = match Command::new(target_exe)
+        .env("SIGITA_UPDATE_READY_TOKEN", &token)
+        .spawn()
+    {
+        Ok(_) => wait_for_host_ready_ack(&ack_path, &token, CURRENT_VERSION, Duration::from_secs(12)),
         Err(_) => false,
     };
 
     if !launch_confirmed {
-        // ROLLBACK OTOMATIS dari .bak karena versi baru gagal start!
-        let _ = rollback_from_backup(target_exe, &bak_path);
-        let _ = fs::remove_dir_all(engine_cache_dir());
-        let _ = Command::new(target_exe).spawn();
-        msg_box(
-            "Sigita Display — Update Di-Rollback Otomatis",
-            "Versi baru gagal mengonfirmasi startup dalam batas waktu. Versi lama telah dikembalikan otomatis dari backup dan dijalankan ulang.",
-            MB_OK | MB_ICONERROR,
-        );
+        // Pastikan proses baru (bila sempat hidup sebagian) berhenti dulu sebelum rollback
+        signal_any_running_host_quit();
+        let rb_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < rb_deadline && is_host_running() {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        match rollback_from_backup(target_exe, &bak_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&lock_path);
+                let _ = fs::remove_file(&ack_path);
+                let _ = fs::remove_dir_all(engine_cache_dir());
+                let _ = Command::new(target_exe).spawn();
+                msg_box(
+                    "Sigita Display — Update Di-Rollback Otomatis",
+                    "Versi baru gagal mengonfirmasi kesiapan Host dalam batas waktu. Versi lama telah dikembalikan otomatis dari backup dan dijalankan ulang.",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            Err(rb_err) => {
+                let _ = fs::remove_file(&lock_path);
+                msg_box(
+                    "Sigita Display — Rollback Gagal",
+                    &format!(
+                        "Versi baru gagal mengonfirmasi startup dan rollback otomatis gagal ({rb_err}).\n\nFile backup tersimpan di:\n{}",
+                        bak_path.display()
+                    ),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
         return;
     }
 
-    // 4. Host baru TERKONFIRMASI hidup -> hapus backup & jadwalkan pembersihan file staging
+    // 4. Host baru TERKONFIRMASI siap (token + versi + PID hidup cocok) -> lepas lock & hapus backup!
+    let _ = fs::remove_file(&lock_path);
+    let _ = fs::remove_file(&ack_path);
     let _ = fs::remove_file(&bak_path);
 
     let escaped = staged_self.to_string_lossy().replace('"', "");
@@ -1138,11 +1248,18 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     .spawn();
 }
 
-fn wait_for_host_ready(timeout: Duration) -> bool {
+fn wait_for_host_ready_ack(
+    ack_path: &Path,
+    expected_token: &str,
+    expected_version: &str,
+    timeout: Duration,
+) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if is_host_running() {
-            return true;
+        if let Ok(content) = fs::read_to_string(ack_path) {
+            if validate_ready_ack_content(&content, expected_token, expected_version) {
+                return true;
+            }
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -1339,5 +1456,54 @@ mod tests {
             parse_sha256_text("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  sigita-display.exe"),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string())
         );
+    }
+
+    #[test]
+    fn startup_cleanup_preserves_backup_during_active_update_and_allows_rollback() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_cleanup_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let target = tmp_dir.join("sigita-display.exe");
+        let staged = tmp_dir.join("staged.exe");
+        let lock = tmp_dir.join("pending_update.lock");
+        fs::write(&target, b"OLD_VERSION_BYTES").unwrap();
+        fs::write(&staged, b"NEW_VERSION_BYTES").unwrap();
+        fs::write(&lock, b"active-tx").unwrap();
+
+        let sha = sha256_file(&staged).unwrap();
+        let bak = atomic_replace_keep_backup(&staged, &target, &sha).unwrap();
+        assert!(bak.exists());
+
+        // Simulasi launcher baru startup ketika transaksi update MASIH aktif:
+        // .bak WAJIB tetap ada dan TIDAK boleh dihapus!
+        cleanup_stale_update_artifacts_with_lock(&target, &lock);
+        assert!(bak.exists(), ".bak tidak boleh dihapus saat pending_update.lock aktif");
+
+        // Rollback HARUS berhasil mengembalikan versi lama!
+        rollback_from_backup(&target, &bak).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"OLD_VERSION_BYTES");
+
+        // Setelah lock dilepas, startup berikutnya membersihkan sisa .bak/.new
+        let _ = fs::write(&bak, b"LEFTOVER");
+        let _ = fs::remove_file(&lock);
+        cleanup_stale_update_artifacts_with_lock(&target, &lock);
+        assert!(!bak.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn readiness_ack_requires_matching_token_version_and_live_pid() {
+        let my_pid = std::process::id();
+        let good = format!("tok-123|1.0.0|{my_pid}");
+        assert!(validate_ready_ack_content(&good, "tok-123", "1.0.0"));
+
+        // Token salah, versi salah, atau PID tidak valid -> WAJIB ditolak
+        assert!(!validate_ready_ack_content(&good, "tok-other", "1.0.0"));
+        assert!(!validate_ready_ack_content(&good, "tok-123", "1.0.1"));
+        assert!(!validate_ready_ack_content("tok-123|1.0.0|0", "tok-123", "1.0.0"));
+        assert!(!validate_ready_ack_content("corrupted", "tok-123", "1.0.0"));
     }
 }

@@ -44,6 +44,7 @@ const TIMER_STARTUP_DELAY: usize = 1;
 const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_TOPOLOGY_POLL: usize = 3;
 const TIMER_RECONNECT: usize = 4;
+const TIMER_READY_ACK: usize = 5;
 const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
 
 /// Menghitung jeda backoff bertahap untuk recovery WebView2 setelah crash (maksimal 60 detik).
@@ -528,6 +529,7 @@ impl HostState {
             let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP_DELAY);
             let _ = KillTimer(Some(self.hwnd), TIMER_DISPLAY_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY_POLL);
+            let _ = KillTimer(Some(self.hwnd), TIMER_READY_ACK);
         }
 
         if let Some(mut child) = self.settings_child.take() {
@@ -645,6 +647,10 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
     // Polling ringan tiap 3 detik untuk mendeteksi hot-plug monitor pada adapter VGA/USB-HDMI
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_TOPOLOGY_POLL, 3000, None);
+        // Konfirmasi kesiapan startup ke updater setelah Win32 message loop aktif 250ms
+        if std::env::var("SIGITA_UPDATE_READY_TOKEN").is_ok() {
+            let _ = SetTimer(Some(hwnd), TIMER_READY_ACK, 250, None);
+        }
     }
 
     if should_open_settings {
@@ -798,6 +804,13 @@ unsafe extern "system" fn host_wnd_proc(
                             }
                         }
                     }
+                    TIMER_READY_ACK => {
+                        let _ = KillTimer(Some(hwnd), TIMER_READY_ACK);
+                        // Konfirmasi siap hanya jika tidak sedang shutdown dan WebView2 init tidak fatal
+                        if !state.shutting_down && state.display.init_error().is_none() {
+                            write_update_ready_ack();
+                        }
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -809,6 +822,23 @@ unsafe extern "system" fn host_wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     })
+}
+
+fn write_update_ready_ack() {
+    if let Ok(token) = std::env::var("SIGITA_UPDATE_READY_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            let dir = crate::app_info::local_data_dir().join("updates");
+            let _ = std::fs::create_dir_all(&dir);
+            let ack_path = dir.join("ready_ack.txt");
+            let payload = format!(
+                "{token}|{}|{}",
+                crate::app_info::APP_VERSION,
+                std::process::id()
+            );
+            let _ = std::fs::write(ack_path, payload);
+        }
+    }
 }
 
 #[cfg(test)]
