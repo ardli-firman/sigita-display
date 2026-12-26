@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alert_wnd;
 mod autostart;
 mod browser;
 mod config;
@@ -14,6 +15,7 @@ use std::cell::RefCell;
 use std::mem::zeroed;
 use std::process::Command;
 use std::ptr::null;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,6 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
+use crate::alert_wnd::{
+    select_alert_spec, PrimaryAlertWindow, WM_ALERT_OPEN_SETTINGS, WM_ALERT_PRIMARY_ACTION,
+};
 use crate::autostart::{to_wide_null, SingleInstanceGuard};
 use crate::browser::{apply_prevent_sleep, detect_browser, BrowserDisplay};
 use crate::config::{
@@ -51,6 +56,7 @@ const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_WATCHDOG: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
+const TIMER_SLOW_LOAD_CHECK: usize = 6;
 
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
 const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
@@ -92,9 +98,13 @@ struct LegacyHost {
     shutting_down: bool,
     ready_ack_sent: bool,
     emergency_hotkey: Option<String>,
+    connecting_since: Option<Instant>,
+    server_degraded_reason: Option<String>,
+    pending_browser_restart: bool,
     tray: TrayController,
     browser: BrowserDisplay,
     backdrop: StatusBackdrop,
+    alert: PrimaryAlertWindow,
     health: HealthMonitor,
 }
 
@@ -104,7 +114,60 @@ impl LegacyHost {
         self.status_text = text.clone();
         self.tray.update_status(kind, &text);
         settings_wnd::update_status_banner(&text, self.preview_on_primary);
+
+        if kind == DisplayStateKind::Connecting && self.startup_ready {
+            if self.connecting_since.is_none() {
+                self.connecting_since = Some(Instant::now());
+            }
+            unsafe {
+                SetTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK, 1000, None);
+            }
+        } else {
+            self.connecting_since = None;
+            unsafe {
+                KillTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK);
+            }
+        }
+
+        if kind != DisplayStateKind::Active {
+            self.server_degraded_reason = None;
+        }
+
+        self.sync_primary_alert();
         self.try_emit_ready_ack();
+    }
+
+    fn sync_primary_alert(&mut self) {
+        if self.shutting_down {
+            self.alert.hide();
+            return;
+        }
+        let elapsed = self.connecting_since.map(|t| t.elapsed().as_secs());
+        let spec = select_alert_spec(
+            self.status_kind,
+            self.preview_on_primary,
+            self.startup_ready,
+            elapsed,
+            self.server_degraded_reason.is_some(),
+        );
+        self.alert.update(spec);
+    }
+
+    fn handle_alert_primary_action(&mut self, code: usize) {
+        match code {
+            1 => self.sync_display(false, false),
+            2 => {
+                self.server_degraded_reason = None;
+                self.sync_display(true, true);
+            }
+            3 => {
+                self.config.display_enabled = true;
+                let _ = self.config.save();
+                self.sync_display(true, true);
+            }
+            4 => self.open_settings(),
+            _ => {}
+        }
     }
 
     /// Mengirim readiness ACK ke updater HANYA ketika komponen aktual sudah terverifikasi:
@@ -195,6 +258,7 @@ impl LegacyHost {
 
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect();
+            self.pending_browser_restart = false;
             self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.hide();
@@ -207,6 +271,7 @@ impl LegacyHost {
             Ok(u) => u,
             Err(_) => {
                 self.cancel_reconnect();
+                self.pending_browser_restart = false;
                 self.health.set_target(None, self.config.retry_interval_secs, false);
                 self.browser.stop();
                 self.backdrop.hide();
@@ -221,6 +286,7 @@ impl LegacyHost {
             resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary)
         else {
             self.cancel_reconnect();
+            self.pending_browser_restart = false;
             self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.hide();
@@ -239,6 +305,7 @@ impl LegacyHost {
         );
 
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
+            self.pending_browser_restart = false;
             self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.show(
@@ -265,6 +332,10 @@ impl LegacyHost {
 
         match self.health.current_result() {
             HealthResult::Checking => {
+                // Simpan permintaan restart browser manual agar tidak hilang saat health probe masih Checking
+                if force_restart_browser {
+                    self.pending_browser_restart = true;
+                }
                 if !self.browser.is_running() {
                     self.backdrop.show(
                         &monitor,
@@ -281,16 +352,60 @@ impl LegacyHost {
                 return;
             }
             HealthResult::Unhealthy(reason) => {
+                // PENTING (SIMRS / AJAX): Bila browser antrian SUDAH TAMPIL di TV dengan URL yang sama,
+                // JANGAN menutup/mengganti web antrian (termasuk saat tombol Muat Ulang ditekan sementara
+                // server masih 500/502)! Pertahankan tampilan terakhir di TV sambil menampilkan Alert Persisten.
+                let url_changed = self.browser.current_url() != valid_url;
+                self.pending_browser_restart = false;
+                if !url_changed
+                    && self.browser.is_running()
+                    && !self.browser.window_closed_by_user()
+                {
+                    logger::warn(&format!(
+                        "Server SIMRS terganggu saat tampilan aktif ({reason}); browser TV tetap dipertahankan, alert layar utama ditampilkan."
+                    ));
+                    self.backdrop.hide();
+                    let force_zorder = !self.preview_on_primary && !overlay::is_identify_active();
+                    self.browser
+                        .enforce_monitor_bounds(&monitor, eff_topmost, force_zorder);
+                    self.server_degraded_reason = Some(reason);
+                    let (kind, text) = if self.preview_on_primary {
+                        (
+                            DisplayStateKind::PreviewPrimary,
+                            format!("Preview aktif di {}", monitor.short_label()),
+                        )
+                    } else {
+                        (
+                            DisplayStateKind::Active,
+                            format!("Aktif di {}", monitor.short_label()),
+                        )
+                    };
+                    self.status_kind = kind;
+                    self.status_text = text.clone();
+                    self.tray.update_status(kind, &text);
+                    settings_wnd::update_status_banner(&text, self.preview_on_primary);
+                    self.sync_primary_alert();
+                    return;
+                }
+                self.server_degraded_reason = None;
                 self.enter_reconnecting_state(&monitor, &valid_url, &reason);
                 return;
             }
-            HealthResult::Healthy => {}
+            HealthResult::Healthy => {
+                if self.server_degraded_reason.is_some() {
+                    logger::info("Server SIMRS kembali sehat (200 OK); menyembunyikan alert layar utama.");
+                    self.server_degraded_reason = None;
+                    self.sync_primary_alert();
+                }
+            }
         }
 
         let url_changed = self.browser.current_url() != valid_url;
         let running = self.browser.is_running();
+        let restart_now = force_restart_browser || self.pending_browser_restart;
+        self.pending_browser_restart = false;
 
-        if force_restart_browser || url_changed || !running {
+        if restart_now || url_changed || !running {
             self.cancel_reconnect();
             self.backdrop.hide();
             logger::info(&format!(
@@ -472,8 +587,10 @@ impl LegacyHost {
             KillTimer(self.hwnd, TIMER_DISPLAY_DEBOUNCE);
             KillTimer(self.hwnd, TIMER_WATCHDOG);
             KillTimer(self.hwnd, TIMER_READY_ACK);
+            KillTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK);
         }
         self.health.stop();
+        self.alert.destroy();
         settings_wnd::destroy_settings_if_open();
         apply_prevent_sleep(false);
         self.browser.stop();
@@ -635,9 +752,13 @@ fn main() {
         shutting_down: false,
         ready_ack_sent: false,
         emergency_hotkey: registered_hotkey,
+        connecting_since: None,
+        server_degraded_reason: None,
+        pending_browser_restart: false,
         tray,
         browser: BrowserDisplay::new(),
         backdrop: StatusBackdrop::new(),
+        alert: PrimaryAlertWindow::create(hwnd),
         health,
     };
 
@@ -778,9 +899,21 @@ unsafe extern "system" fn host_wnd_proc(
                 0
             }
             WM_APP_HEALTH_UPDATE => {
-                // Status kesehatan server/LAN berubah (putus atau pulih) -> JANGAN reset ke Checking lagi!
-                let recovered = matches!(host.health.current_result(), HealthResult::Healthy);
-                host.sync_display(recovered, false);
+                // Status kesehatan server/LAN berubah:
+                // - Jika pulih (`Healthy`) dan browser belum jalan atau ada permintaan reload manual -> launch/restart!
+                // - Jika pulih (`Healthy`) otomatis dan browser sudah jalan -> cukup hapus alert layar utama tanpa kedip!
+                let healthy_now = matches!(host.health.current_result(), HealthResult::Healthy);
+                let need_launch =
+                    healthy_now && (!host.browser.is_running() || host.pending_browser_restart);
+                host.sync_display(need_launch, false);
+                0
+            }
+            WM_ALERT_PRIMARY_ACTION => {
+                host.handle_alert_primary_action(wparam);
+                0
+            }
+            WM_ALERT_OPEN_SETTINGS => {
+                host.open_settings();
                 0
             }
             WM_SETTINGS_APPLIED => {
@@ -834,47 +967,52 @@ unsafe extern "system" fn host_wnd_proc(
                     TIMER_DISPLAY_DEBOUNCE => {
                         KillTimer(hwnd, TIMER_DISPLAY_DEBOUNCE);
                         host.sync_display(false, false);
+                        host.alert.ensure_topmost_and_in_bounds();
                     }
                     TIMER_WATCHDOG => {
                         let latest = enumerate_monitors();
                         let sig = topology_signature(&latest);
                         if sig != host.last_topology_sig {
                             host.sync_display(false, false);
-                        } else if host.status_kind == DisplayStateKind::Active
-                            || host.status_kind == DisplayStateKind::PreviewPrimary
-                        {
-                            if let Some(mon) = resolve_target_monitor(
-                                &latest,
-                                &host.config,
-                                host.preview_on_primary,
-                            ) {
-                                if host.browser.is_running() && !host.browser.window_closed_by_user() {
-                                    let force_zorder =
-                                        !host.preview_on_primary && !overlay::is_identify_active();
-                                    let eff_topmost = effective_always_on_top(
-                                        host.config.always_on_top,
-                                        host.preview_on_primary,
-                                        host.emergency_hotkey.is_some(),
-                                    );
-                                    host.browser.enforce_monitor_bounds(
-                                        &mon,
-                                        eff_topmost,
-                                        force_zorder,
-                                    );
-                                } else if host.preview_on_primary {
-                                    // User menutup browser Preview secara manual (mis. Alt+F4),
-                                    // termasuk jika proses background Chromium sempat tersisa:
-                                    // hentikan Job Object, matikan Preview & buka Pengaturan.
-                                    logger::info("Jendela browser Preview ditutup oleh user; menonaktifkan Preview Layar Utama.");
-                                    host.browser.stop();
-                                    host.preview_on_primary = false;
-                                    host.sync_display(false, false);
-                                    host.open_settings();
-                                } else {
-                                    // Jendela browser layar kedua sempat tertutup -> bersihkan proses sisa & hidupkan ulang
-                                    host.browser.stop();
-                                    host.sync_display(false, false);
+                            host.alert.ensure_topmost_and_in_bounds();
+                        } else {
+                            if host.status_kind == DisplayStateKind::Active
+                                || host.status_kind == DisplayStateKind::PreviewPrimary
+                            {
+                                if let Some(mon) = resolve_target_monitor(
+                                    &latest,
+                                    &host.config,
+                                    host.preview_on_primary,
+                                ) {
+                                    if host.browser.is_running()
+                                        && !host.browser.window_closed_by_user()
+                                    {
+                                        let force_zorder = !host.preview_on_primary
+                                            && !overlay::is_identify_active();
+                                        let eff_topmost = effective_always_on_top(
+                                            host.config.always_on_top,
+                                            host.preview_on_primary,
+                                            host.emergency_hotkey.is_some(),
+                                        );
+                                        host.browser.enforce_monitor_bounds(
+                                            &mon,
+                                            eff_topmost,
+                                            force_zorder,
+                                        );
+                                    } else if host.preview_on_primary {
+                                        logger::info("Jendela browser Preview ditutup oleh user; menonaktifkan Preview Layar Utama.");
+                                        host.browser.stop();
+                                        host.preview_on_primary = false;
+                                        host.sync_display(false, false);
+                                        host.open_settings();
+                                    } else {
+                                        host.browser.stop();
+                                        host.sync_display(false, false);
+                                    }
                                 }
+                            }
+                            if host.alert.is_visible() && !overlay::is_identify_active() {
+                                host.alert.ensure_topmost_and_in_bounds();
                             }
                         }
                     }
@@ -885,6 +1023,9 @@ unsafe extern "system" fn host_wnd_proc(
                     TIMER_READY_ACK => {
                         KillTimer(hwnd, TIMER_READY_ACK);
                         host.try_emit_ready_ack();
+                    }
+                    TIMER_SLOW_LOAD_CHECK => {
+                        host.sync_primary_alert();
                     }
                     _ => {}
                 }

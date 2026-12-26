@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::{Child, Command};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -21,6 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
+use crate::alert_wnd::{
+    select_alert_spec, PrimaryAlertWindow, WM_ALERT_OPEN_SETTINGS, WM_ALERT_PRIMARY_ACTION,
+};
 use crate::autostart;
 use crate::config::{
     normalize_and_validate_url, AppConfig, DisplayStateKind, RuntimeStatus,
@@ -29,6 +33,7 @@ use crate::display::{
     apply_prevent_sleep, describe_web_error, DisplayWindow, WM_DISPLAY_NAV_RESULT,
     WM_DISPLAY_PROCESS_FAILED, WM_DISPLAY_USER_CLOSE,
 };
+use crate::health::{HealthMonitor, HealthResult, WM_APP_HEALTH_UPDATE};
 use crate::instance::{self, IpcCommand, IpcResponse};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay;
@@ -51,6 +56,7 @@ const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_TOPOLOGY_POLL: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
+const TIMER_SLOW_LOAD_CHECK: usize = 6;
 const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
 
 /// Menonaktifkan display & preview secara persisten saat pintasan darurat ditekan
@@ -114,9 +120,13 @@ struct HostState {
     shutting_down: bool,
     ready_ack_sent: bool,
     emergency_hotkey: Option<String>,
+    connecting_since: Option<Instant>,
+    server_degraded_reason: Option<String>,
     webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
+    alert: PrimaryAlertWindow,
+    health: HealthMonitor,
     ipc_rx: Receiver<(IpcCommand, Sender<IpcResponse>)>,
     settings_child: Option<Child>,
 }
@@ -294,7 +304,113 @@ impl HostState {
         self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
         self.status.save_snapshot();
         self.tray.update_status(state, &status_text);
+
+        // Kelola timer deteksi loading lambat (> 5 dtk) hanya saat state == Connecting & startup selesai
+        if state == DisplayStateKind::Connecting && self.startup_ready {
+            if self.connecting_since.is_none() {
+                self.connecting_since = Some(Instant::now());
+            }
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_SLOW_LOAD_CHECK, 1000, None);
+            }
+        } else {
+            self.connecting_since = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SLOW_LOAD_CHECK);
+            }
+        }
+
+        // Kelola background health monitor: hanya aktif memantau server saat tampilan web sudah Active
+        // (supaya saat SIMRS 500/502/504 atau AJAX gagal, web TV TETAP TAMPIL sambil layar utama diberi alert!)
+        if state == DisplayStateKind::Active {
+            if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
+                let probe_interval = self.config.retry_interval_secs.max(10);
+                self.health.set_target(Some(url), probe_interval);
+            }
+        } else {
+            self.server_degraded_reason = None;
+            self.health.set_target(None, 10);
+        }
+
+        self.sync_primary_alert();
         self.try_emit_ready_ack();
+    }
+
+    fn sync_primary_alert(&mut self) {
+        if self.shutting_down {
+            self.alert.hide();
+            return;
+        }
+        let elapsed = self.connecting_since.map(|t| t.elapsed().as_secs());
+        let spec = select_alert_spec(
+            self.status.state,
+            self.preview_on_primary,
+            self.startup_ready,
+            elapsed,
+            self.server_degraded_reason.is_some(),
+        );
+        self.alert.update(spec);
+    }
+
+    fn handle_health_update(&mut self) {
+        if self.shutting_down || self.status.state != DisplayStateKind::Active {
+            return;
+        }
+        match self.health.current_result() {
+            HealthResult::Unhealthy(reason) => {
+                tracing::warn!(
+                    "Background health check mendeteksi gangguan server SIMRS saat tampilan Active: {reason}. Web antrian tetap dipertahankan di layar kedua; alert persisten ditampilkan di layar utama."
+                );
+                self.server_degraded_reason = Some(reason);
+            }
+            HealthResult::Healthy | HealthResult::Idle => {
+                if self.server_degraded_reason.is_some() {
+                    tracing::info!(
+                        "Server SIMRS kembali sehat (200 OK); menyembunyikan alert persisten layar utama."
+                    );
+                }
+                self.server_degraded_reason = None;
+            }
+        }
+        self.sync_primary_alert();
+    }
+
+    fn trigger_manual_reload(&mut self) {
+        self.server_degraded_reason = None;
+        self.webview_recovery_attempts = 0;
+        self.is_reconnecting = false;
+        self.cancel_reconnect_timer();
+        if !self.display.has_webview() {
+            self.attempt_webview_recovery();
+        } else {
+            // Gunakan sync_display_and_status(true) agar state kembali ke Connecting,
+            // TIMER_SLOW_LOAD_CHECK aktif, dan alert persisten tersinkronisasi bersih.
+            self.sync_display_and_status(true);
+        }
+    }
+
+    fn handle_alert_primary_action(&mut self, code: usize) {
+        match code {
+            1 => {
+                // Cek Layar / Rescan monitor
+                self.webview_recovery_attempts = 0;
+                self.sync_display_and_status(false);
+            }
+            2 => {
+                // Muat Ulang / Coba Lagi
+                self.trigger_manual_reload();
+            }
+            3 => {
+                // Tampilkan Lagi (Enable display)
+                self.config.display_enabled = true;
+                let _ = self.config.save();
+                self.sync_display_and_status(true);
+            }
+            4 => {
+                self.open_settings_window();
+            }
+            _ => {}
+        }
     }
 
     /// Mengirim readiness ACK 4-field ke updater HANYA ketika startup & state aktual sudah pasti:
@@ -446,9 +562,10 @@ impl HostState {
                 self.set_status(kind, text, Some(mon_label), Some(adapter), None);
             } else if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
                 tracing::warn!(
-                    "Navigasi ke '{}' gagal (kode WebError={}), menjadwalkan auto-reconnect...",
+                    "Navigasi ke '{}' gagal (kode WebError={}, HTTP={}), menjadwalkan auto-reconnect...",
                     url,
-                    info.error_status
+                    info.error_status,
+                    info.http_status_code
                 );
                 self.schedule_reconnect(&url, info.error_status);
             }
@@ -650,17 +767,7 @@ impl HostState {
     fn handle_tray_menu_cmd(&mut self, cmd: u32) {
         match cmd {
             MENU_OPEN_SETTINGS => self.open_settings_window(),
-            MENU_RELOAD => {
-                self.webview_recovery_attempts = 0;
-                if !self.display.has_webview() {
-                    self.attempt_webview_recovery();
-                } else if self.display.is_visible() {
-                    self.navigation_pending = true;
-                    let _ = self.display.reload();
-                } else {
-                    self.sync_display_and_status(true);
-                }
-            }
+            MENU_RELOAD => self.trigger_manual_reload(),
             MENU_TOGGLE_DISPLAY => {
                 self.config.display_enabled = !self.config.display_enabled;
                 if !self.config.display_enabled {
@@ -707,14 +814,7 @@ impl HostState {
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
                 IpcCommand::ReloadDisplay => {
-                    self.webview_recovery_attempts = 0;
-                    if !self.display.has_webview() {
-                        self.attempt_webview_recovery();
-                    } else if self.display.is_visible() {
-                        let _ = self.display.reload();
-                    } else {
-                        self.sync_display_and_status(true);
-                    }
+                    self.trigger_manual_reload();
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
                 IpcCommand::ToggleDisplayVisible => {
@@ -772,7 +872,11 @@ impl HostState {
             let _ = KillTimer(Some(self.hwnd), TIMER_DISPLAY_DEBOUNCE);
             let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY_POLL);
             let _ = KillTimer(Some(self.hwnd), TIMER_READY_ACK);
+            let _ = KillTimer(Some(self.hwnd), TIMER_SLOW_LOAD_CHECK);
         }
+
+        self.health.stop();
+        self.alert.destroy();
 
         if let Some(mut child) = self.settings_child.take() {
             let _ = child.kill();
@@ -849,6 +953,8 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
 
     let tray = TrayController::new(hwnd);
     let display = DisplayWindow::create(hwnd)?;
+    let alert = PrimaryAlertWindow::create(hwnd);
+    let health = HealthMonitor::start(hwnd);
     let monitors = enumerate_monitors();
     let last_topology_sig = topology_signature(&monitors);
 
@@ -909,9 +1015,13 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         shutting_down: false,
         ready_ack_sent: false,
         emergency_hotkey: registered_hotkey,
+        connecting_since: None,
+        server_degraded_reason: None,
         webview_recovery_attempts: 0,
         tray,
         display,
+        alert,
+        health,
         ipc_rx,
         settings_child: None,
     };
@@ -1053,6 +1163,18 @@ unsafe extern "system" fn host_wnd_proc(
                 state.handle_display_user_close();
                 LRESULT(0)
             }
+            WM_APP_HEALTH_UPDATE => {
+                state.handle_health_update();
+                LRESULT(0)
+            }
+            WM_ALERT_PRIMARY_ACTION => {
+                state.handle_alert_primary_action(wparam.0);
+                LRESULT(0)
+            }
+            WM_ALERT_OPEN_SETTINGS => {
+                state.open_settings_window();
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_EMERGENCY_HIDE {
                     state.trigger_emergency_hide();
@@ -1075,6 +1197,7 @@ unsafe extern "system" fn host_wnd_proc(
                         let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_DEBOUNCE);
                         state.webview_recovery_attempts = 0;
                         state.sync_display_and_status(false);
+                        state.alert.ensure_topmost_and_in_bounds();
                     }
                     TIMER_TOPOLOGY_POLL => {
                         let latest = enumerate_monitors();
@@ -1085,18 +1208,24 @@ unsafe extern "system" fn host_wnd_proc(
                                 latest.len()
                             );
                             state.sync_display_and_status(false);
-                        } else if state.display.is_visible()
-                            && effective_always_on_top(
-                                state.config.always_on_top,
-                                state.preview_on_primary,
-                                state.emergency_hotkey.is_some(),
-                            )
-                        {
-                            // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus;
-                            // saat Preview atau overlay Identifikasi aktif, hanya pulihkan jika WS_EX_TOPMOST sempat hilang.
-                            let force_zorder =
-                                !state.preview_on_primary && !overlay::is_identify_active();
-                            state.display.enforce_always_on_top(true, force_zorder);
+                            state.alert.ensure_topmost_and_in_bounds();
+                        } else {
+                            if state.display.is_visible()
+                                && effective_always_on_top(
+                                    state.config.always_on_top,
+                                    state.preview_on_primary,
+                                    state.emergency_hotkey.is_some(),
+                                )
+                            {
+                                // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus;
+                                // saat Preview atau overlay Identifikasi aktif, hanya pulihkan jika WS_EX_TOPMOST sempat hilang.
+                                let force_zorder =
+                                    !state.preview_on_primary && !overlay::is_identify_active();
+                                state.display.enforce_always_on_top(true, force_zorder);
+                            }
+                            if state.alert.is_visible() && !overlay::is_identify_active() {
+                                state.alert.ensure_topmost_and_in_bounds();
+                            }
                         }
                     }
                     TIMER_RECONNECT => {
@@ -1121,6 +1250,9 @@ unsafe extern "system" fn host_wnd_proc(
                     TIMER_READY_ACK => {
                         let _ = KillTimer(Some(hwnd), TIMER_READY_ACK);
                         state.try_emit_ready_ack();
+                    }
+                    TIMER_SLOW_LOAD_CHECK => {
+                        state.sync_primary_alert();
                     }
                     _ => {}
                 }

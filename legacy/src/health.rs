@@ -186,7 +186,7 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
 
     let mut stream_opt = None;
     for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(4000)) {
             stream_opt = Some(s);
             break;
         }
@@ -202,8 +202,8 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
         return HealthResult::Healthy;
     }
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(8000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(4000)));
 
     let path = extract_http_path(valid_url);
     let host_header = if port == 80 {
@@ -223,7 +223,7 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
 
     let mut collected = Vec::with_capacity(256);
     let mut chunk = [0u8; 256];
-    let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+    let deadline = std::time::Instant::now() + Duration::from_millis(8000);
 
     loop {
         if std::time::Instant::now() >= deadline {
@@ -296,6 +296,8 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2: u32 = 0x0800;
     const WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3: u32 = 0x2000;
+    const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+    const SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS: u32 = 0x3300;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
@@ -389,7 +391,8 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
                 size_of::<u32>() as u32,
             );
         }
-        let _ = set_timeouts(session, 2000, 2000, 2000, 2500);
+        // Timeout toleran 8 detik agar SIMRS yang agak delay (3–6 dtk) tidak salah dianggap mati
+        let _ = set_timeouts(session, 4000, 4000, 4000, 8000);
 
         let host_w = to_wide_null(&host);
         let conn = connect(session, host_w.as_ptr(), port, 0);
@@ -417,6 +420,15 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
             return None;
         }
 
+        // Banyak server SIMRS lokal memakai self-signed SSL; abaikan error sertifikat saat health probe
+        let sec_flags = SECURITY_FLAG_IGNORE_ALL_CERT_ERRORS;
+        let _ = set_option(
+            req,
+            WINHTTP_OPTION_SECURITY_FLAGS,
+            &sec_flags as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+
         let result = if send_req(req, null(), 0, null_mut(), 0, 0, 0) != 0
             && recv_resp(req, null_mut()) != 0
         {
@@ -435,8 +447,12 @@ fn check_https_via_winhttp(valid_url: &str) -> Option<HealthResult> {
                     Some(HealthResult::Unhealthy(format!(
                         "Server HTTPS mengembalikan error HTTP {status_code}"
                     )))
-                } else {
+                } else if status_code >= 100 {
                     Some(HealthResult::Healthy)
+                } else {
+                    Some(HealthResult::Unhealthy(
+                        "Status respons HTTPS tidak valid".to_string(),
+                    ))
                 }
             } else {
                 Some(HealthResult::Unhealthy(

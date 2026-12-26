@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
-    ICoreWebView2ProcessFailedEventArgs, COREWEBVIEW2_WEB_ERROR_STATUS,
-    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2ProcessFailedEventArgs,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
     wait_with_pump, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -55,6 +55,7 @@ pub struct NavEventInfo {
     pub navigation_id: u64,
     pub success: bool,
     pub error_status: i32,
+    pub http_status_code: i32,
     pub is_status_page: bool,
     pub generation: u64,
 }
@@ -364,10 +365,14 @@ impl DisplayWindow {
                     let mut is_success = windows::core::BOOL(0);
                     let mut web_err = COREWEBVIEW2_WEB_ERROR_STATUS(0);
                     let mut nav_id = 0u64;
+                    let mut http_status_code = 0i32;
                     unsafe {
                         let _ = args.IsSuccess(&mut is_success);
                         let _ = args.WebErrorStatus(&mut web_err);
                         let _ = args.NavigationId(&mut nav_id);
+                        if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
+                            let _ = args2.HttpStatusCode(&mut http_status_code);
+                        }
                     }
 
                     let origin = tracker_done.borrow_mut().on_navigation_completed(nav_id);
@@ -386,10 +391,22 @@ impl DisplayWindow {
                         return Ok(());
                     };
 
+                    // Tangkap HTTP 4xx/5xx (termasuk 500/502 Bad Gateway/503/504 Gateway Timeout)
+                    // walau server mengirim HTML error page yang membuat WebView2 melaporkan IsSuccess=true!
+                    // Catatan: NavigationCompleted hanya terjadi pada navigasi halaman utama, TIDAK pada AJAX fetch/XHR.
+                    let http_failed = !origin.is_status_page && http_status_code >= 400;
+                    let effective_success = is_success.as_bool() && !http_failed;
+                    let effective_err = if http_failed && web_err.0 == 0 {
+                        15
+                    } else {
+                        web_err.0
+                    };
+
                     pending_nav_events.borrow_mut().push_back(NavEventInfo {
                         navigation_id: nav_id,
-                        success: is_success.as_bool(),
-                        error_status: web_err.0,
+                        success: effective_success,
+                        error_status: effective_err,
+                        http_status_code,
                         is_status_page: origin.is_status_page,
                         generation: origin.generation,
                     });
@@ -398,8 +415,8 @@ impl DisplayWindow {
                         let _ = PostMessageW(
                             Some(host_hwnd_nav),
                             WM_DISPLAY_NAV_RESULT,
-                            WPARAM(if is_success.as_bool() { 1 } else { 0 }),
-                            LPARAM(web_err.0 as isize),
+                            WPARAM(if effective_success { 1 } else { 0 }),
+                            LPARAM(effective_err as isize),
                         );
                     }
                 }
@@ -616,21 +633,6 @@ impl DisplayWindow {
             webview
                 .Navigate(PCWSTR(url_w.as_ptr()))
                 .with_context(|| format!("Gagal navigasi ke {url}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn reload(&mut self) -> Result<()> {
-        if !self.current_url.is_empty() {
-            let url = self.current_url.clone();
-            return self.navigate(&url);
-        }
-        if let Some(ref webview) = self.webview {
-            self.nav_tracker.borrow_mut().begin_navigation();
-            self.pending_nav_events.borrow_mut().clear();
-            unsafe {
-                webview.Reload().context("Gagal reload WebView2")?;
-            }
         }
         Ok(())
     }

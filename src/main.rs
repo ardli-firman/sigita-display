@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alert_wnd;
 mod app_info;
 mod autostart;
 mod config;
 mod display;
+mod health;
 mod host;
 mod instance;
 mod monitor;
