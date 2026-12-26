@@ -72,6 +72,7 @@ struct HostState {
     preview_on_primary: bool,
     startup_ready: bool,
     is_reconnecting: bool,
+    navigation_pending: bool,
     shutting_down: bool,
     ready_ack_sent: bool,
     webview_recovery_attempts: u32,
@@ -120,6 +121,7 @@ impl HostState {
 
         if !self.config.display_enabled && !self.preview_on_primary {
             self.cancel_reconnect_timer();
+            self.navigation_pending = false;
             self.display.hide();
             apply_prevent_sleep(false);
             self.set_status(
@@ -136,6 +138,7 @@ impl HostState {
             Ok(u) => u,
             Err(_) => {
                 self.cancel_reconnect_timer();
+                self.navigation_pending = false;
                 self.display.hide();
                 apply_prevent_sleep(false);
                 self.set_status(
@@ -153,6 +156,7 @@ impl HostState {
         let target = resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary);
         let Some(monitor) = target else {
             self.cancel_reconnect_timer();
+            self.navigation_pending = false;
             self.display.hide();
             apply_prevent_sleep(false);
             self.set_status(
@@ -172,6 +176,7 @@ impl HostState {
         let url_changed = self.display.current_url() != valid_url;
         if force_navigate || url_changed || !was_visible {
             self.is_reconnecting = false;
+            self.navigation_pending = true;
             self.cancel_reconnect_timer();
             tracing::info!(
                 "Menampilkan '{}' di {} ({} • {})",
@@ -192,8 +197,18 @@ impl HostState {
 
             if let Err(e) = self.display.navigate(&valid_url) {
                 tracing::error!("Gagal navigasi WebView2: {e:#}");
+                self.navigation_pending = false;
                 self.schedule_reconnect(&valid_url, 11);
             }
+        } else if self.navigation_pending {
+            // Navigasi awal masih berlangsung -> JANGAN ubah ke Active/PreviewPrimary walau WM_DISPLAYCHANGE masuk!
+            self.set_status(
+                DisplayStateKind::Connecting,
+                format!("Memuat di {}...", monitor.short_label()),
+                Some(monitor.short_label()),
+                Some(format!("{} ({})", monitor.adapter_name, monitor.connector)),
+                None,
+            );
         } else if !self.is_reconnecting {
             let state_kind = if self.preview_on_primary {
                 DisplayStateKind::PreviewPrimary
@@ -304,6 +319,8 @@ impl HostState {
         if info.is_status_page {
             return;
         }
+
+        self.navigation_pending = false;
 
         if info.success {
             self.is_reconnecting = false;
@@ -459,6 +476,7 @@ impl HostState {
                 if !self.display.has_webview() {
                     self.attempt_webview_recovery();
                 } else if self.display.is_visible() {
+                    self.navigation_pending = true;
                     let _ = self.display.reload();
                 } else {
                     self.sync_display_and_status(true);
@@ -655,6 +673,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         preview_on_primary: false,
         startup_ready: !need_startup_delay,
         is_reconnecting: false,
+        navigation_pending: false,
         shutting_down: false,
         ready_ack_sent: false,
         webview_recovery_attempts: 0,
@@ -830,8 +849,10 @@ unsafe extern "system" fn host_wnd_proc(
                                 normalize_and_validate_url(&state.config.queue_url)
                             {
                                 tracing::info!("Mencoba menghubungkan ulang ke {url}...");
+                                state.navigation_pending = true;
                                 if let Err(e) = state.display.navigate(&url) {
                                     tracing::warn!("Retry navigasi gagal: {e:#}");
+                                    state.navigation_pending = false;
                                     state.schedule_reconnect(&url, 11);
                                 }
                             }

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, GetLastError, HWND, LPARAM, LRESULT, STILL_ACTIVE, WPARAM,
 };
-use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    REPLACEFILE_WRITE_THROUGH,
+};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, WHITE_BRUSH};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
@@ -1255,8 +1258,24 @@ fn write_lock_overwrite(lock_path: &Path, rec: &UpdateLockRecord) -> Result<(), 
         if ok != 0 {
             return Ok(());
         }
-        // Fallback rename
-        let _ = fs::remove_file(lock_path);
+
+        // Fallback atomik TANPA menghapus lock_path terlebih dahulu!
+        let moved = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                lock_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+
+        let err = unsafe { GetLastError() };
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "Gagal mengganti lock transaksi secara atomik (Windows error {err}); lock lama dipertahankan utuh."
+        ));
     }
 
     fs::rename(&tmp_path, lock_path).map_err(|e| {
@@ -2151,6 +2170,41 @@ mod tests {
             bak_path: bak_a.clone(),
         };
         assert!(resolve_recovery_pair(&exe_b, Some(&mismatched)).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn atomic_lock_overwrite_preserves_old_lock_when_destination_locked_or_transitions_cleanly() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_atomic_lock_ov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let lock = tmp_dir.join("pending_update.lock");
+        let target = tmp_dir.join("sigita-display.exe");
+        let bak = sibling_with_suffix(&target, ".bak");
+
+        let rec1 = UpdateLockRecord {
+            stage: UpdateStage::Preparing,
+            updater_pid: std::process::id(),
+            token: "tok-1".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak.clone(),
+        };
+        create_update_lock(&lock, &rec1).unwrap();
+
+        let rec2 = UpdateLockRecord {
+            stage: UpdateStage::Swapping,
+            updater_pid: std::process::id(),
+            token: "tok-1".to_string(),
+            target_exe: target,
+            bak_path: bak,
+        };
+        write_lock_overwrite(&lock, &rec2).unwrap();
+        let parsed = UpdateLockRecord::parse(&fs::read_to_string(&lock).unwrap()).unwrap();
+        assert_eq!(parsed.stage, UpdateStage::Swapping);
+        assert!(!sibling_with_suffix(&lock, ".tmp").exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
