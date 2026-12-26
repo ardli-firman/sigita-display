@@ -1123,6 +1123,21 @@ pub fn validate_ready_ack_content(
     is_pid_alive(pid)
 }
 
+fn create_update_lock(lock_path: &Path, token: &str, target_exe: &Path) -> Result<(), String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder transaksi {}: {e}", parent.display()))?;
+    }
+    let mut f = File::create(lock_path)
+        .map_err(|e| format!("Gagal menulis {}: {e}", lock_path.display()))?;
+    let body = format!("{token}|{}", target_exe.display());
+    f.write_all(body.as_bytes())
+        .map_err(|e| format!("Gagal menyimpan isi lock transaksi: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("Gagal flush lock transaksi ke disk: {e}"))?;
+    Ok(())
+}
+
 fn generate_update_token() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1150,13 +1165,22 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
         return;
     };
 
-    let _ = fs::create_dir_all(updates_dir());
     let lock_path = pending_update_lock_path();
     let ack_path = ready_ack_path();
     let token = generate_update_token();
 
-    // Pasang lock transaksi SEBELUM swap agar startup launcher baru TIDAK menghapus .bak!
-    let _ = fs::write(&lock_path, format!("{token}|{}", target_exe.display()));
+    // Pasang lock transaksi SEBELUM menghentikan host atau melakukan swap!
+    // Jika gagal dibuat (disk penuh / permission), BATALKAN update sebelum menyentuh Host yang sedang berjalan.
+    if let Err(e) = create_update_lock(&lock_path, &token, target_exe) {
+        msg_box(
+            "Sigita Display — Update Dibatalkan (Aman)",
+            &format!(
+                "Gagal membuat file kunci transaksi update ({e}).\n\nUpdate dibatalkan sebelum menyentuh aplikasi yang sedang berjalan."
+            ),
+            MB_OK | MB_ICONERROR,
+        );
+        return;
+    }
     let _ = fs::remove_file(&ack_path);
 
     // 1. Minta Host daemon (Modern maupun Legacy) berhenti bersih
@@ -1220,11 +1244,15 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
                 );
             }
             Err(rb_err) => {
-                let _ = fs::remove_file(&lock_path);
+                // PENTING: PERTAHANKAN pending_update.lock agar startup berikutnya TIDAK menghapus .bak!
+                let _ = fs::write(
+                    &lock_path,
+                    format!("ROLLBACK_REQUIRED|{}", bak_path.display()),
+                );
                 msg_box(
                     "Sigita Display — Rollback Gagal",
                     &format!(
-                        "Versi baru gagal mengonfirmasi startup dan rollback otomatis gagal ({rb_err}).\n\nFile backup tersimpan di:\n{}",
+                        "Versi baru gagal mengonfirmasi startup dan rollback otomatis gagal ({rb_err}).\n\nFile backup dilindungi di:\n{}\n\nSilakan salin file .bak tersebut menimpa sigita-display.exe secara manual.",
                         bak_path.display()
                     ),
                     MB_OK | MB_ICONERROR,
@@ -1505,5 +1533,29 @@ mod tests {
         assert!(!validate_ready_ack_content(&good, "tok-123", "1.0.1"));
         assert!(!validate_ready_ack_content("tok-123|1.0.0|0", "tok-123", "1.0.0"));
         assert!(!validate_ready_ack_content("corrupted", "tok-123", "1.0.0"));
+    }
+
+    #[test]
+    fn failed_rollback_keeps_lock_and_protects_backup_on_subsequent_startups() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_failed_rb_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let target = tmp_dir.join("sigita-display.exe");
+        let bak = sibling_with_suffix(&target, ".bak");
+        let lock = tmp_dir.join("pending_update.lock");
+
+        fs::write(&target, b"BROKEN_NEW").unwrap();
+        fs::write(&bak, b"GOOD_OLD_BACKUP").unwrap();
+        create_update_lock(&lock, "tok-fail", &target).unwrap();
+        fs::write(&lock, format!("ROLLBACK_REQUIRED|{}", bak.display())).unwrap();
+
+        // Startup berikutnya TIDAK BOLEH menghapus .bak selama ROLLBACK_REQUIRED lock ada!
+        cleanup_stale_update_artifacts_with_lock(&target, &lock);
+        assert!(bak.exists());
+        assert_eq!(fs::read(&bak).unwrap(), b"GOOD_OLD_BACKUP");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

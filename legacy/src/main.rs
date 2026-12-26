@@ -324,7 +324,7 @@ impl LegacyHost {
     }
 }
 
-fn write_update_ready_ack() {
+fn write_update_ready_ack(state_tag: &str) {
     if let Ok(token) = std::env::var("SIGITA_UPDATE_READY_TOKEN") {
         let token = token.trim();
         if !token.is_empty() {
@@ -332,7 +332,7 @@ fn write_update_ready_ack() {
             let _ = std::fs::create_dir_all(&dir);
             let ack_path = dir.join("ready_ack.txt");
             let payload = format!(
-                "{token}|{}|{}",
+                "{token}|{}|{}|{state_tag}",
                 config::APP_VERSION,
                 std::process::id()
             );
@@ -626,7 +626,19 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     TIMER_READY_ACK => {
                         KillTimer(hwnd, TIMER_READY_ACK);
-                        write_update_ready_ack();
+                        // Konfirmasi kesiapan hanya jika Host aktif sehat DAN komponen browser tersedia
+                        let browser_ok = host.status_kind != DisplayStateKind::BrowserMissing
+                            && detect_browser(host.config.browser_path.as_deref()).is_some();
+                        if !host.shutting_down && browser_ok {
+                            let state_tag = match host.status_kind {
+                                DisplayStateKind::Active | DisplayStateKind::PreviewPrimary => {
+                                    "active"
+                                }
+                                DisplayStateKind::WaitingForSecondScreen => "waiting_monitor",
+                                _ => "ready",
+                            };
+                            write_update_ready_ack(state_tag);
+                        }
                     }
                     _ => {}
                 }
