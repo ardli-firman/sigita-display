@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Static CRT: meniadakan ketergantungan VCRUNTIME140.dll & api-ms-win-crt-*.dll
+# agar langsung jalan di Windows 7 SP1 fresh tanpa perlu install VC++ Redistributable!
+rustflags = ["-C", "target-feature=+crt-static"]

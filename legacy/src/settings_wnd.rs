@@ -1,0 +1,541 @@
+use std::cell::RefCell;
+use std::mem::zeroed;
+use std::ptr::null;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, GetStockObject, HFONT, WHITE_BRUSH,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowTextLengthW,
+    GetWindowTextW, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
+    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, ES_NUMBER, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::autostart::{self, to_wide_null};
+use crate::browser;
+use crate::config::{normalize_and_validate_url, AppConfig, MonitorSelectionMode};
+use crate::monitor::{enumerate_monitors, MonitorInfo};
+
+const SETTINGS_WND_CLASS: &str = "SigitaDisplayLegacySettingsWnd";
+
+pub const WM_SETTINGS_APPLIED: u32 = 0x8000 + 50;
+pub const WM_SETTINGS_IDENTIFY: u32 = 0x8000 + 51;
+pub const WM_SETTINGS_PREVIEW_TOGGLE: u32 = 0x8000 + 52;
+pub const WM_SETTINGS_RELOAD: u32 = 0x8000 + 53;
+pub const WM_SETTINGS_UNINSTALL: u32 = 0x8000 + 54;
+
+const ID_LBL_STATUS: i32 = 1001;
+const ID_EDIT_URL: i32 = 1002;
+const ID_RADIO_AUTO: i32 = 1003;
+const ID_RADIO_SPEC: i32 = 1004;
+const ID_COMBO_MON: i32 = 1005;
+const ID_BTN_RESCAN: i32 = 1006;
+const ID_BTN_IDENTIFY: i32 = 1007;
+const ID_BTN_PREVIEW: i32 = 1008;
+const ID_EDIT_BROWSER: i32 = 1009;
+const ID_CHK_AUTOSTART: i32 = 1010;
+const ID_CHK_ONTOP: i32 = 1011;
+const ID_CHK_SLEEP: i32 = 1012;
+const ID_CHK_ENABLED: i32 = 1013;
+const ID_EDIT_DELAY: i32 = 1014;
+const ID_EDIT_RETRY: i32 = 1015;
+const ID_BTN_RELOAD: i32 = 1016;
+const ID_BTN_SAVE: i32 = 1017;
+const ID_BTN_TRAY: i32 = 1018;
+const ID_BTN_UNINSTALL: i32 = 1019;
+
+struct SettingsDialogState {
+    hwnd: HWND,
+    host_hwnd: HWND,
+    font_regular: HFONT,
+    font_bold: HFONT,
+    monitors: Vec<MonitorInfo>,
+}
+
+thread_local! {
+    static DIALOG_STATE: RefCell<Option<SettingsDialogState>> = const { RefCell::new(None) };
+}
+
+pub fn open_or_focus_settings(
+    host_hwnd: HWND,
+    config: &AppConfig,
+    status_text: &str,
+    preview_on_primary: bool,
+) {
+    let existing = DIALOG_STATE.with(|s| s.borrow().as_ref().map(|d| d.hwnd));
+    if let Some(hwnd) = existing {
+        if hwnd != 0 {
+            refresh_controls(hwnd, config, status_text, preview_on_primary);
+            unsafe {
+                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+    }
+
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+    }
+
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    let class_w = to_wide_null(SETTINGS_WND_CLASS);
+    let title_w = to_wide_null("Pengaturan — Sigita Display (Win 7 / 10 / 11)");
+
+    let mut wc: WNDCLASSW = unsafe { zeroed() };
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = Some(settings_wnd_proc);
+    wc.hInstance = hinst;
+    wc.hbrBackground = unsafe { GetStockObject(WHITE_BRUSH as i32) };
+    wc.lpszClassName = class_w.as_ptr();
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_w.as_ptr(),
+            title_w.as_ptr(),
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            140,
+            90,
+            660,
+            620,
+            0,
+            0,
+            hinst,
+            null(),
+        )
+    };
+    if hwnd == 0 {
+        return;
+    }
+
+    let face = to_wide_null("Segoe UI");
+    let font_regular = unsafe { CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+    let font_bold = unsafe { CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+
+    build_controls(hwnd, hinst, font_regular, font_bold);
+
+    DIALOG_STATE.with(|s| {
+        *s.borrow_mut() = Some(SettingsDialogState {
+            hwnd,
+            host_hwnd,
+            font_regular,
+            font_bold,
+            monitors: Vec::new(),
+        });
+    });
+
+    refresh_controls(hwnd, config, status_text, preview_on_primary);
+    unsafe {
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
+    DIALOG_STATE.with(|s| {
+        if let Some(ref st) = *s.borrow() {
+            set_ctrl_text(st.hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
+            set_ctrl_text(
+                st.hwnd,
+                ID_BTN_PREVIEW,
+                if preview_on_primary {
+                    "Matikan Preview"
+                } else {
+                    "Preview Layar Utama"
+                },
+            );
+        }
+    });
+}
+
+pub fn destroy_settings_if_open() {
+    let old = DIALOG_STATE.with(|s| s.borrow_mut().take());
+    if let Some(st) = old {
+        unsafe {
+            if st.hwnd != 0 {
+                DestroyWindow(st.hwnd);
+            }
+            if st.font_regular != 0 {
+                DeleteObject(st.font_regular);
+            }
+            if st.font_bold != 0 {
+                DeleteObject(st.font_bold);
+            }
+        }
+    }
+}
+
+fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
+    let mk = |cls: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: HFONT| {
+        let cls_w = to_wide_null(cls);
+        let txt_w = to_wide_null(text);
+        let ctrl = unsafe {
+            CreateWindowExW(
+                ex,
+                cls_w.as_ptr(),
+                txt_w.as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                w,
+                h,
+                hwnd,
+                id as isize,
+                hinst,
+                null(),
+            )
+        };
+        unsafe {
+            SendMessageW(ctrl, WM_SETFONT, font as usize, 1);
+        }
+        ctrl
+    };
+
+    // Header status
+    mk("STATIC", "Sigita Display — Legacy Edition (Windows 7 / 10 / 11)", 0, 0, 18, 14, 460, 22, 0, f_bold);
+    mk("BUTTON", "Reload", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 540, 10, 90, 28, ID_BTN_RELOAD, f_reg);
+    mk("STATIC", "Status Live: ...", 0, 0, 18, 40, 610, 22, ID_LBL_STATUS, f_reg);
+
+    // Group 1: Website Antrian
+    mk("BUTTON", "1. Website Antrian (Local Network)", BS_GROUPBOX as u32, 0, 16, 70, 616, 76, 0, f_bold);
+    mk("STATIC", "URL:", 0, 0, 30, 100, 44, 22, 0, f_reg);
+    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 78, 96, 538, 26, ID_EDIT_URL, f_reg);
+
+    // Group 2: Multi-Monitor & Multi-GPU
+    mk("BUTTON", "2. Layar Tujuan (Motherboard iGPU & VGA External)", BS_GROUPBOX as u32, 0, 16, 156, 616, 144, 0, f_bold);
+    mk("BUTTON", "Otomatis Second Screen (Disarankan)", BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP, 0, 30, 184, 260, 22, ID_RADIO_AUTO, f_reg);
+    mk("BUTTON", "Pilih Monitor Spesifik", BS_AUTORADIOBUTTON as u32 | WS_TABSTOP, 0, 300, 184, 180, 22, ID_RADIO_SPEC, f_reg);
+    mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 30, 214, 586, 200, ID_COMBO_MON, f_reg);
+    mk("BUTTON", "Scan Ulang Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 30, 254, 140, 30, ID_BTN_RESCAN, f_reg);
+    mk("BUTTON", "Identifikasi Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 180, 254, 150, 30, ID_BTN_IDENTIFY, f_reg);
+    mk("BUTTON", "Preview Layar Utama", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 254, 170, 30, ID_BTN_PREVIEW, f_reg);
+
+    // Group 3: Browser & Perilaku Windows
+    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 310, 616, 212, 0, f_bold);
+    mk("STATIC", "Browser (opsional, kosong = auto Chrome/Edge):", 0, 0, 30, 336, 340, 20, 0, f_reg);
+    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 30, 358, 586, 25, ID_EDIT_BROWSER, f_reg);
+
+    mk("BUTTON", "Auto-Start saat Boot Windows (HKCU, tanpa Admin/UAC)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 394, 420, 22, ID_CHK_AUTOSTART, f_reg);
+    mk("BUTTON", "Cegah Layar Tidur & Screensaver", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 420, 280, 22, ID_CHK_SLEEP, f_reg);
+    mk("BUTTON", "Always on Top (Selalu di Atas)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 330, 420, 260, 22, ID_CHK_ONTOP, f_reg);
+    mk("BUTTON", "Aktifkan Layar Antrian", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 446, 260, 22, ID_CHK_ENABLED, f_reg);
+
+    mk("STATIC", "Jeda Startup (detik):", 0, 0, 30, 480, 140, 22, 0, f_reg);
+    mk("EDIT", "4", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 175, 476, 60, 24, ID_EDIT_DELAY, f_reg);
+
+    mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 480, 170, 22, 0, f_reg);
+    mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 476, 60, 24, ID_EDIT_RETRY, f_reg);
+
+    // Bottom buttons
+    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 536, 140, 32, ID_BTN_UNINSTALL, f_reg);
+    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 536, 118, 32, ID_BTN_TRAY, f_reg);
+    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 536, 140, 32, ID_BTN_SAVE, f_bold);
+}
+
+fn refresh_controls(
+    hwnd: HWND,
+    config: &AppConfig,
+    status_text: &str,
+    preview_on_primary: bool,
+) {
+    let monitors = enumerate_monitors();
+    set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
+    set_ctrl_text(hwnd, ID_EDIT_URL, &config.queue_url);
+
+    let detected_browser = browser::detect_browser(config.browser_path.as_deref())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    set_ctrl_text(
+        hwnd,
+        ID_EDIT_BROWSER,
+        config.browser_path.as_deref().unwrap_or(&detected_browser),
+    );
+
+    set_check(hwnd, ID_RADIO_AUTO, config.monitor_mode == MonitorSelectionMode::AutoSecondary);
+    set_check(hwnd, ID_RADIO_SPEC, config.monitor_mode == MonitorSelectionMode::Specific);
+
+    let autostart_checked = if crate::config::config_path().exists() {
+        config.auto_start && autostart::is_autostart_enabled()
+    } else {
+        true
+    };
+    set_check(hwnd, ID_CHK_AUTOSTART, autostart_checked);
+    set_check(hwnd, ID_CHK_ONTOP, config.always_on_top);
+    set_check(hwnd, ID_CHK_SLEEP, config.prevent_sleep);
+    set_check(hwnd, ID_CHK_ENABLED, config.display_enabled);
+
+    set_ctrl_text(hwnd, ID_EDIT_DELAY, &config.startup_delay_secs.to_string());
+    set_ctrl_text(hwnd, ID_EDIT_RETRY, &config.retry_interval_secs.to_string());
+    set_ctrl_text(
+        hwnd,
+        ID_BTN_PREVIEW,
+        if preview_on_primary {
+            "Matikan Preview"
+        } else {
+            "Preview Layar Utama"
+        },
+    );
+
+    populate_monitor_combo(hwnd, &monitors, config.preferred_monitor_id.as_deref());
+
+    DIALOG_STATE.with(|s| {
+        if let Some(ref mut st) = *s.borrow_mut() {
+            st.monitors = monitors;
+        }
+    });
+}
+
+fn populate_monitor_combo(hwnd: HWND, monitors: &[MonitorInfo], preferred_id: Option<&str>) {
+    let combo = unsafe { GetDlgItem(hwnd, ID_COMBO_MON) };
+    if combo == 0 {
+        return;
+    }
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    }
+    let mut selected_idx: usize = 0;
+    for (idx, m) in monitors.iter().enumerate() {
+        let label = to_wide_null(&m.display_label());
+        unsafe {
+            SendMessageW(combo, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
+        }
+        if preferred_id == Some(m.device_id.as_str())
+            || (preferred_id.is_none() && !m.is_primary)
+        {
+            selected_idx = idx;
+        }
+    }
+    if !monitors.is_empty() {
+        unsafe {
+            SendMessageW(combo, CB_SETCURSEL, selected_idx, 0);
+        }
+    }
+}
+
+fn set_ctrl_text(hwnd: HWND, id: i32, text: &str) {
+    let ctrl = unsafe { GetDlgItem(hwnd, id) };
+    if ctrl != 0 {
+        let w = to_wide_null(text);
+        unsafe {
+            SetWindowTextW(ctrl, w.as_ptr());
+        }
+    }
+}
+
+fn get_ctrl_text(hwnd: HWND, id: i32) -> String {
+    let ctrl = unsafe { GetDlgItem(hwnd, id) };
+    if ctrl == 0 {
+        return String::new();
+    }
+    let len = unsafe { GetWindowTextLengthW(ctrl) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let copied = unsafe { GetWindowTextW(ctrl, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+}
+
+fn set_check(hwnd: HWND, id: i32, checked: bool) {
+    let ctrl = unsafe { GetDlgItem(hwnd, id) };
+    if ctrl != 0 {
+        unsafe {
+            SendMessageW(
+                ctrl,
+                BM_SETCHECK,
+                if checked { BST_CHECKED } else { BST_UNCHECKED } as usize,
+                0,
+            );
+        }
+    }
+}
+
+fn is_checked(hwnd: HWND, id: i32) -> bool {
+    let ctrl = unsafe { GetDlgItem(hwnd, id) };
+    if ctrl == 0 {
+        return false;
+    }
+    unsafe { SendMessageW(ctrl, BM_GETCHECK, 0, 0) as u32 == BST_CHECKED }
+}
+
+fn handle_save(hwnd: HWND) {
+    let raw_url = get_ctrl_text(hwnd, ID_EDIT_URL);
+    let url = match normalize_and_validate_url(&raw_url) {
+        Ok(u) => u,
+        Err(e) => {
+            show_msg(hwnd, "URL Tidak Valid", &e, true);
+            return;
+        }
+    };
+
+    let mode = if is_checked(hwnd, ID_RADIO_SPEC) {
+        MonitorSelectionMode::Specific
+    } else {
+        MonitorSelectionMode::AutoSecondary
+    };
+
+    let sel_idx = unsafe {
+        let combo = GetDlgItem(hwnd, ID_COMBO_MON);
+        SendMessageW(combo, CB_GETCURSEL, 0, 0)
+    };
+
+    let (pref_id, pref_label, host_hwnd) = DIALOG_STATE.with(|s| {
+        let borrow = s.borrow();
+        let Some(ref st) = *borrow else {
+            return (None, None, 0);
+        };
+        let mon = if sel_idx >= 0 {
+            st.monitors.get(sel_idx as usize)
+        } else {
+            None
+        };
+        (
+            mon.map(|m| m.device_id.clone()),
+            mon.map(|m| m.display_label()),
+            st.host_hwnd,
+        )
+    });
+
+    let browser_raw = get_ctrl_text(hwnd, ID_EDIT_BROWSER).trim().to_string();
+    let browser_path = if browser_raw.is_empty() {
+        None
+    } else {
+        Some(browser_raw)
+    };
+
+    let delay = get_ctrl_text(hwnd, ID_EDIT_DELAY)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(4)
+        .min(60);
+    let retry = get_ctrl_text(hwnd, ID_EDIT_RETRY)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(5)
+        .clamp(2, 60);
+
+    let cfg = AppConfig {
+        queue_url: url,
+        monitor_mode: mode,
+        preferred_monitor_id: pref_id,
+        preferred_monitor_label: pref_label,
+        auto_start: is_checked(hwnd, ID_CHK_AUTOSTART),
+        startup_delay_secs: delay,
+        always_on_top: is_checked(hwnd, ID_CHK_ONTOP),
+        prevent_sleep: is_checked(hwnd, ID_CHK_SLEEP),
+        retry_interval_secs: retry,
+        display_enabled: is_checked(hwnd, ID_CHK_ENABLED),
+        browser_path,
+    };
+
+    if let Err(e) = cfg.save() {
+        show_msg(hwnd, "Gagal Menyimpan", &e, true);
+        return;
+    }
+    if let Err(e) = autostart::set_autostart(cfg.auto_start) {
+        show_msg(hwnd, "Peringatan Auto-Start", &e, true);
+    }
+
+    if host_hwnd != 0 {
+        unsafe {
+            PostMessageW(host_hwnd, WM_SETTINGS_APPLIED, 0, 0);
+        }
+    }
+
+    show_msg(
+        hwnd,
+        "Pengaturan Tersimpan",
+        "Konfigurasi Sigita Display berhasil disimpan dan diterapkan.",
+        false,
+    );
+}
+
+fn show_msg(hwnd: HWND, title: &str, body: &str, is_error: bool) {
+    let t = to_wide_null(title);
+    let b = to_wide_null(body);
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            b.as_ptr(),
+            t.as_ptr(),
+            MB_OK | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION },
+        );
+    }
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let host_hwnd = DIALOG_STATE.with(|s| s.borrow().as_ref().map(|d| d.host_hwnd).unwrap_or(0));
+            match id {
+                ID_BTN_SAVE => handle_save(hwnd),
+                ID_BTN_TRAY => {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                ID_BTN_RESCAN => {
+                    let mons = enumerate_monitors();
+                    let cfg = AppConfig::load();
+                    populate_monitor_combo(hwnd, &mons, cfg.preferred_monitor_id.as_deref());
+                    DIALOG_STATE.with(|s| {
+                        if let Some(ref mut st) = *s.borrow_mut() {
+                            st.monitors = mons;
+                        }
+                    });
+                }
+                ID_BTN_IDENTIFY => {
+                    if host_hwnd != 0 {
+                        PostMessageW(host_hwnd, WM_SETTINGS_IDENTIFY, 0, 0);
+                    }
+                }
+                ID_BTN_PREVIEW => {
+                    if host_hwnd != 0 {
+                        PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
+                    }
+                }
+                ID_BTN_RELOAD => {
+                    if host_hwnd != 0 {
+                        PostMessageW(host_hwnd, WM_SETTINGS_RELOAD, 0, 0);
+                    }
+                }
+                ID_BTN_UNINSTALL => {
+                    if host_hwnd != 0 {
+                        PostMessageW(host_hwnd, WM_SETTINGS_UNINSTALL, 0, 0);
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            // Tutup window settings = sembunyi ke System Tray (Host & layar antrian tetap hidup)
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

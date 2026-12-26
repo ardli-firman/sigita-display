@@ -1,0 +1,680 @@
+use anyhow::{Context, Result};
+use chrono::Local;
+use std::cell::RefCell;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::process::{Child, Command};
+use std::sync::mpsc::{self, Receiver, Sender};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, MSG, SW_RESTORE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+
+use crate::autostart;
+use crate::config::{
+    normalize_and_validate_url, AppConfig, DisplayStateKind, RuntimeStatus,
+};
+use crate::display::{
+    apply_prevent_sleep, describe_web_error, DisplayWindow, WM_DISPLAY_NAV_RESULT,
+    WM_DISPLAY_PROCESS_FAILED,
+};
+use crate::instance::{self, IpcCommand, IpcResponse};
+use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
+use crate::overlay;
+use crate::tray::{
+    TrayController, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS, MENU_PREVIEW_PRIMARY, MENU_QUIT,
+    MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
+};
+
+const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
+pub const SETTINGS_WINDOW_TITLE: &str = "Pengaturan — Sigita Display";
+
+const WM_APP_IPC_WAKE: u32 = 0x8000 + 30;
+
+const TIMER_STARTUP_DELAY: usize = 1;
+const TIMER_DISPLAY_DEBOUNCE: usize = 2;
+const TIMER_TOPOLOGY_POLL: usize = 3;
+const TIMER_RECONNECT: usize = 4;
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+thread_local! {
+    static HOST_STATE: RefCell<Option<HostState>> = const { RefCell::new(None) };
+}
+
+struct HostState {
+    hwnd: HWND,
+    taskbar_created_msg: u32,
+    config: AppConfig,
+    status: RuntimeStatus,
+    monitors: Vec<MonitorInfo>,
+    last_topology_sig: String,
+    preview_on_primary: bool,
+    startup_ready: bool,
+    is_reconnecting: bool,
+    tray: TrayController,
+    display: DisplayWindow,
+    ipc_rx: Receiver<(IpcCommand, Sender<IpcResponse>)>,
+    settings_child: Option<Child>,
+}
+
+impl HostState {
+    fn sync_display_and_status(&mut self, force_navigate: bool) {
+        self.monitors = enumerate_monitors();
+        self.last_topology_sig = topology_signature(&self.monitors);
+        self.status.monitor_count = self.monitors.len();
+        self.status.preview_on_primary = self.preview_on_primary;
+        self.status.display_enabled = self.config.display_enabled;
+        self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
+
+        if !self.startup_ready {
+            self.set_status(
+                DisplayStateKind::Connecting,
+                format!("Menunggu startup ({} dtk)...", self.config.startup_delay_secs),
+                None,
+                None,
+                None,
+            );
+            return;
+        }
+
+        if let Some(err) = self.display.init_error() {
+            let err_owned = err.to_string();
+            self.display.hide();
+            apply_prevent_sleep(false);
+            self.set_status(
+                DisplayStateKind::WebViewError,
+                "WebView2 Runtime bermasalah".to_string(),
+                None,
+                None,
+                Some(err_owned),
+            );
+            return;
+        }
+
+        if !self.config.display_enabled && !self.preview_on_primary {
+            self.cancel_reconnect_timer();
+            self.display.hide();
+            apply_prevent_sleep(false);
+            self.set_status(
+                DisplayStateKind::Hidden,
+                "Display disembunyikan".to_string(),
+                None,
+                None,
+                None,
+            );
+            return;
+        }
+
+        let valid_url = match normalize_and_validate_url(&self.config.queue_url) {
+            Ok(u) => u,
+            Err(_) => {
+                self.cancel_reconnect_timer();
+                self.display.hide();
+                apply_prevent_sleep(false);
+                self.set_status(
+                    DisplayStateKind::NoUrl,
+                    "URL antrian belum diatur".to_string(),
+                    None,
+                    None,
+                    None,
+                );
+                return;
+            }
+        };
+
+        // Tentukan target monitor — TIDAK PERNAH otomatis lompat ke layar utama!
+        let target = resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary);
+        let Some(monitor) = target else {
+            self.cancel_reconnect_timer();
+            self.display.hide();
+            apply_prevent_sleep(false);
+            self.set_status(
+                DisplayStateKind::WaitingForSecondScreen,
+                "Menunggu layar kedua tersambung...".to_string(),
+                None,
+                None,
+                None,
+            );
+            return;
+        };
+
+        let was_visible = self.display.is_visible();
+        self.display.show_on_monitor(&monitor, self.config.always_on_top);
+        apply_prevent_sleep(self.config.prevent_sleep);
+
+        let url_changed = self.display.current_url() != valid_url;
+        if force_navigate || url_changed || !was_visible {
+            self.is_reconnecting = false;
+            self.cancel_reconnect_timer();
+            tracing::info!(
+                "Menampilkan '{}' di {} ({} • {})",
+                valid_url,
+                monitor.short_label(),
+                monitor.adapter_name,
+                monitor.connector
+            );
+
+            let state_kind = if self.preview_on_primary {
+                DisplayStateKind::PreviewPrimary
+            } else {
+                DisplayStateKind::Connecting
+            };
+            let label = format!("Memuat di {}...", monitor.short_label());
+            self.set_status(
+                state_kind,
+                label,
+                Some(monitor.short_label()),
+                Some(format!("{} ({})", monitor.adapter_name, monitor.connector)),
+                None,
+            );
+
+            if let Err(e) = self.display.navigate(&valid_url) {
+                tracing::error!("Gagal navigasi WebView2: {e:#}");
+                self.schedule_reconnect(&valid_url, 11);
+            }
+        } else if !self.is_reconnecting {
+            let state_kind = if self.preview_on_primary {
+                DisplayStateKind::PreviewPrimary
+            } else {
+                DisplayStateKind::Active
+            };
+            let text = if self.preview_on_primary {
+                format!("Preview di {}", monitor.short_label())
+            } else {
+                format!("Aktif di {}", monitor.short_label())
+            };
+            self.set_status(
+                state_kind,
+                text,
+                Some(monitor.short_label()),
+                Some(format!("{} ({})", monitor.adapter_name, monitor.connector)),
+                None,
+            );
+        }
+    }
+
+    fn set_status(
+        &mut self,
+        state: DisplayStateKind,
+        status_text: String,
+        active_monitor_label: Option<String>,
+        active_adapter_name: Option<String>,
+        last_error: Option<String>,
+    ) {
+        self.status.state = state;
+        self.status.status_text = status_text.clone();
+        self.status.active_monitor_label = active_monitor_label;
+        self.status.active_adapter_name = active_adapter_name;
+        self.status.last_error = last_error;
+        self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
+        self.status.save_snapshot();
+        self.tray.update_status(state, &status_text);
+    }
+
+    fn schedule_reconnect(&mut self, url: &str, err_code: i32) {
+        let retry_secs = self.config.retry_interval_secs.clamp(2, 120);
+        self.is_reconnecting = true;
+        self.display.show_reconnecting_page(url, retry_secs, err_code);
+
+        let reason = describe_web_error(err_code);
+        let mon_label = self.status.active_monitor_label.clone();
+        let adapter = self.status.active_adapter_name.clone();
+        self.set_status(
+            DisplayStateKind::Reconnecting,
+            format!("Menghubungkan ulang ({retry_secs} dtk)..."),
+            mon_label,
+            adapter,
+            Some(reason.to_string()),
+        );
+
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_RECONNECT, retry_secs * 1000, None);
+        }
+    }
+
+    fn cancel_reconnect_timer(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RECONNECT);
+        }
+    }
+
+    fn handle_nav_result(&mut self) {
+        let Some(info) = self.display.take_last_nav_info() else {
+            return;
+        };
+
+        if info.is_status_page {
+            return;
+        }
+
+        if info.success {
+            self.is_reconnecting = false;
+            self.cancel_reconnect_timer();
+            let mon_label = self.status.active_monitor_label.clone();
+            let adapter = self.status.active_adapter_name.clone();
+            let (kind, text) = if self.preview_on_primary {
+                (
+                    DisplayStateKind::PreviewPrimary,
+                    format!(
+                        "Preview aktif di {}",
+                        mon_label.as_deref().unwrap_or("Layar Utama")
+                    ),
+                )
+            } else {
+                (
+                    DisplayStateKind::Active,
+                    format!("Aktif di {}", mon_label.as_deref().unwrap_or("Layar Kedua")),
+                )
+            };
+            self.set_status(kind, text, mon_label, adapter, None);
+        } else if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
+            tracing::warn!(
+                "Navigasi ke '{}' gagal (kode WebError={}), menjadwalkan auto-reconnect...",
+                url,
+                info.error_status
+            );
+            self.schedule_reconnect(&url, info.error_status);
+        }
+    }
+
+    fn handle_process_failed(&mut self) {
+        if let Err(e) = self.display.recreate_after_crash() {
+            tracing::error!("Recovery WebView2 gagal: {e:#}");
+            if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
+                self.schedule_reconnect(&url, 11);
+            }
+        }
+    }
+
+    fn open_settings_window(&mut self) {
+        // Cek apakah child --settings masih hidup
+        if let Some(ref mut child) = self.settings_child {
+            match child.try_wait() {
+                Ok(None) => {
+                    // Masih berjalan -> angkat ke depan
+                    let title_w = to_wide_null(SETTINGS_WINDOW_TITLE);
+                    unsafe {
+                        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
+                            if !hwnd.is_invalid() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                                return;
+                            }
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    self.settings_child = None;
+                }
+            }
+        }
+
+        match std::env::current_exe() {
+            Ok(exe) => match Command::new(exe).arg("--settings").spawn() {
+                Ok(child) => {
+                    self.settings_child = Some(child);
+                }
+                Err(e) => {
+                    tracing::error!("Gagal membuka window Pengaturan GPUI: {e}");
+                }
+            },
+            Err(e) => tracing::error!("Gagal membaca current_exe: {e}"),
+        }
+    }
+
+    fn reload_config_and_apply(&mut self) {
+        self.config = AppConfig::load();
+        if let Err(e) = autostart::set_autostart(self.config.auto_start) {
+            tracing::warn!("Gagal sinkronisasi auto-start HKCU: {e:#}");
+        }
+        self.sync_display_and_status(true);
+    }
+
+    fn handle_tray_menu_cmd(&mut self, cmd: u32) {
+        match cmd {
+            MENU_OPEN_SETTINGS => self.open_settings_window(),
+            MENU_RELOAD => {
+                if self.display.is_visible() {
+                    let _ = self.display.reload();
+                } else {
+                    self.sync_display_and_status(true);
+                }
+            }
+            MENU_TOGGLE_DISPLAY => {
+                self.config.display_enabled = !self.config.display_enabled;
+                if !self.config.display_enabled {
+                    self.preview_on_primary = false;
+                }
+                let _ = self.config.save();
+                self.sync_display_and_status(false);
+            }
+            MENU_IDENTIFY_SCREENS => overlay::show_identify_overlays(),
+            MENU_PREVIEW_PRIMARY => {
+                self.preview_on_primary = !self.preview_on_primary;
+                self.sync_display_and_status(false);
+            }
+            MENU_QUIT => self.shutdown_and_quit(),
+            _ => {}
+        }
+    }
+
+    fn drain_ipc(&mut self) {
+        let mut pending = Vec::new();
+        while let Ok(item) = self.ipc_rx.try_recv() {
+            pending.push(item);
+        }
+
+        for (cmd, resp_tx) in pending {
+            match cmd {
+                IpcCommand::OpenSettings => {
+                    self.open_settings_window();
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::GetStatus => {
+                    let _ = resp_tx.send(IpcResponse::Status(self.status.clone()));
+                }
+                IpcCommand::ApplyConfig => {
+                    self.reload_config_and_apply();
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::ReloadDisplay => {
+                    if self.display.is_visible() {
+                        let _ = self.display.reload();
+                    } else {
+                        self.sync_display_and_status(true);
+                    }
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::ToggleDisplayVisible => {
+                    self.config.display_enabled = !self.config.display_enabled;
+                    if !self.config.display_enabled {
+                        self.preview_on_primary = false;
+                    }
+                    let _ = self.config.save();
+                    self.sync_display_and_status(false);
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::SetPreviewPrimary { enabled } => {
+                    self.preview_on_primary = enabled;
+                    self.sync_display_and_status(false);
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::IdentifyMonitors => {
+                    overlay::show_identify_overlays();
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                }
+                IpcCommand::Quit => {
+                    let _ = resp_tx.send(IpcResponse::Ok);
+                    self.shutdown_and_quit();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn shutdown_and_quit(&mut self) {
+        tracing::info!("Menghentikan Sigita Display Host...");
+        self.cancel_reconnect_timer();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_STARTUP_DELAY);
+            let _ = KillTimer(Some(self.hwnd), TIMER_DISPLAY_DEBOUNCE);
+            let _ = KillTimer(Some(self.hwnd), TIMER_TOPOLOGY_POLL);
+        }
+
+        if let Some(mut child) = self.settings_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        self.display.shutdown();
+        self.tray.remove();
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            PostQuitMessage(0);
+        }
+    }
+}
+
+pub fn run_host(is_autostart: bool) -> Result<()> {
+    // Wajib inisialisasi COM Apartment-Threaded di thread UI sebelum WebView2 dibuat
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let config = AppConfig::load();
+    // Refresh entri per-user Installed Apps & sinkronisasi HKCU Run (0 UAC)
+    if let Err(e) = autostart::register_installed_app() {
+        tracing::warn!("Gagal mendaftarkan HKCU Installed Apps: {e:#}");
+    }
+    if let Err(e) = autostart::set_autostart(config.auto_start) {
+        tracing::warn!("Gagal sinkronisasi auto-start HKCU: {e:#}");
+    }
+
+    let class_w = to_wide_null(HOST_WND_CLASS);
+    let hinstance: HINSTANCE = unsafe {
+        GetModuleHandleW(PCWSTR::null())
+            .map(HINSTANCE::from)
+            .unwrap_or_default()
+    };
+
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(host_wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: PCWSTR(class_w.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .context("Gagal membuat Host Win32 window")?;
+
+    let taskbar_msg_w = to_wide_null("TaskbarCreated");
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr())) };
+
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let wake_hwnd_raw = hwnd.0 as isize;
+    instance::start_ipc_server(ipc_tx, move || unsafe {
+        let target = HWND(wake_hwnd_raw as *mut std::ffi::c_void);
+        let _ = PostMessageW(Some(target), WM_APP_IPC_WAKE, WPARAM(0), LPARAM(0));
+    });
+
+    let tray = TrayController::new(hwnd);
+    let display = DisplayWindow::create(hwnd)?;
+    let monitors = enumerate_monitors();
+    let last_topology_sig = topology_signature(&monitors);
+
+    let need_startup_delay = is_autostart && config.startup_delay_secs > 0;
+    let should_open_settings = !is_autostart || !config.has_valid_url();
+
+    let mut state = HostState {
+        hwnd,
+        taskbar_created_msg,
+        config,
+        status: RuntimeStatus::default(),
+        monitors,
+        last_topology_sig,
+        preview_on_primary: false,
+        startup_ready: !need_startup_delay,
+        is_reconnecting: false,
+        tray,
+        display,
+        ipc_rx,
+        settings_child: None,
+    };
+
+    state.sync_display_and_status(true);
+
+    if need_startup_delay {
+        let delay_ms = state.config.startup_delay_secs.clamp(1, 60) * 1000;
+        tracing::info!(
+            "Mode --autostart: menunggu {} detik agar driver VGA & jaringan LAN siap...",
+            state.config.startup_delay_secs
+        );
+        unsafe {
+            let _ = SetTimer(Some(hwnd), TIMER_STARTUP_DELAY, delay_ms, None);
+        }
+    }
+
+    // Polling ringan tiap 3 detik untuk mendeteksi hot-plug monitor pada adapter VGA/USB-HDMI
+    unsafe {
+        let _ = SetTimer(Some(hwnd), TIMER_TOPOLOGY_POLL, 3000, None);
+    }
+
+    if should_open_settings {
+        state.open_settings_window();
+    }
+
+    HOST_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(state);
+    });
+
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    HOST_STATE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+
+    unsafe {
+        CoUninitialize();
+    }
+
+    Ok(())
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    HOST_STATE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        if msg == state.taskbar_created_msg && state.taskbar_created_msg != 0 {
+            tracing::info!("Explorer taskbar di-restart, menampilkan ulang ikon tray...");
+            state.tray.re_add();
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_TRAY_CALLBACK => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                match mouse_msg {
+                    WM_LBUTTONDBLCLK => {
+                        state.open_settings_window();
+                    }
+                    WM_RBUTTONUP | WM_LBUTTONUP => {
+                        let status_line = format!("Status: {}", state.status.status_text);
+                        if let Some(cmd) = state.tray.show_context_menu(
+                            &status_line,
+                            state.config.display_enabled,
+                            state.preview_on_primary,
+                        ) {
+                            state.handle_tray_menu_cmd(cmd);
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_APP_IPC_WAKE => {
+                state.drain_ipc();
+                LRESULT(0)
+            }
+            WM_DISPLAY_NAV_RESULT => {
+                state.handle_nav_result();
+                LRESULT(0)
+            }
+            WM_DISPLAY_PROCESS_FAILED => {
+                state.handle_process_failed();
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
+                tracing::info!("Perubahan display/power Windows terdeteksi, menjadwalkan re-attach...");
+                let _ = SetTimer(Some(hwnd), TIMER_DISPLAY_DEBOUNCE, 600, None);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_TIMER => {
+                match wparam.0 {
+                    TIMER_STARTUP_DELAY => {
+                        let _ = KillTimer(Some(hwnd), TIMER_STARTUP_DELAY);
+                        state.startup_ready = true;
+                        state.sync_display_and_status(true);
+                    }
+                    TIMER_DISPLAY_DEBOUNCE => {
+                        let _ = KillTimer(Some(hwnd), TIMER_DISPLAY_DEBOUNCE);
+                        state.sync_display_and_status(false);
+                    }
+                    TIMER_TOPOLOGY_POLL => {
+                        let latest = enumerate_monitors();
+                        let sig = topology_signature(&latest);
+                        if sig != state.last_topology_sig {
+                            tracing::info!(
+                                "Perubahan topologi monitor terdeteksi (polling): {} layar aktif.",
+                                latest.len()
+                            );
+                            state.sync_display_and_status(false);
+                        }
+                    }
+                    TIMER_RECONNECT => {
+                        let _ = KillTimer(Some(hwnd), TIMER_RECONNECT);
+                        if state.is_reconnecting {
+                            if let Ok(url) = normalize_and_validate_url(&state.config.queue_url) {
+                                tracing::info!("Mencoba menghubungkan ulang ke {url}...");
+                                if let Err(e) = state.display.navigate(&url) {
+                                    tracing::warn!("Retry navigasi gagal: {e:#}");
+                                    state.schedule_reconnect(&url, 11);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    })
+}

@@ -1,0 +1,30 @@
+[package]
+name = "sigita-display-universal"
+version = "1.0.0"
+edition = "2021"
+description = "Sigita Display Universal — Single .exe otomatis memilih GPUI Kit (Win 10/11) atau Native Win32 (Win 7/10 awal)"
+
+[[bin]]
+name = "sigita-display"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = "=0.7.2"
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+miniz_oxide = "=0.7.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

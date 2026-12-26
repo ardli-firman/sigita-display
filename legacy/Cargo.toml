@@ -1,0 +1,32 @@
+[package]
+name = "sigita-display-legacy"
+version = "1.0.0"
+edition = "2021"
+description = "Sigita Display Legacy Edition — Support Windows 7 SP1, Windows 10 (semua versi), dan Windows 11"
+
+[[bin]]
+name = "sigita-display-legacy"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "=1.0.197", features = ["derive"] }
+serde_json = "=1.0.114"
+windows-sys = { version = "=0.52.0", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"

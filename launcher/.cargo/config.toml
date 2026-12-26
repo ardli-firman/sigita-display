@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# Static CRT: nol VCRUNTIME140.dll & nol api-ms-win-crt-*.dll agar 100% jalan di Windows 7 SP1 fresh!
+rustflags = ["-C", "target-feature=+crt-static"]
