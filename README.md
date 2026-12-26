@@ -69,6 +69,29 @@ cargo +1.77.2 build --release
 - Konfigurasi: `%APPDATA%\sigita-display\config.json`
 - Data WebView2 & Log: `%LOCALAPPDATA%\sigita-display\`
 
+## Update Manual (dari GitHub Releases)
+
+Sigita Display **tidak pernah melakukan auto-update di background** agar layar antrian tidak pernah terganggu. Untuk mengecek update secara manual:
+- Klik tombol **Cek Update** di jendela Pengaturan (GPUI maupun Legacy), atau
+- Klik kanan ikon System Tray → **Cek Update (Manual)...**
+
+Keamanan & keandalan proses update:
+- Berjalan di proses terisolasi (`--check-update`), sehingga gangguan internet/GitHub tidak akan memengaruhi atau membuat crash layar antrian.
+- Selama unduhan berlangsung, display antrian tetap aktif penuh.
+- Memverifikasi **ukuran file + header PE (`MZ`) + SHA-256 checksum** terhadap asset `.sha256` dari GitHub Releases.
+- Menjalankan binary baru dari staging (`--swap-update`) untuk memastikan kompatibilitas OS sebelum mengganti `.exe` lama, memakai **backup `.bak` + rollback otomatis** jika terjadi kegagalan.
+
+### Cara Membuat Rilis Baru di GitHub (GitHub Actions)
+
+Workflow [.github/workflows/release.yml](.github/workflows/release.yml) otomatis mem-build `sigita-display.exe` Universal (Modern + Legacy), menjalankan semua unit test, membuat checksum `sigita-display.exe.sha256`, dan mempublikasikan GitHub Release saat Anda push tag versi:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Atau jalankan manual lewat tab **Actions → Release Sigita Display → Run workflow** di GitHub.
+
 ## Uninstall (Bebas UAC)
 
 Pilih salah satu cara berikut:

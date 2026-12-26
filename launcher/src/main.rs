@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updater;
+
 use std::ffi::{c_void, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -75,7 +77,7 @@ impl SystemProbe {
     }
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
@@ -90,7 +92,7 @@ fn config_dir() -> PathBuf {
     base.join(APP_ID)
 }
 
-fn local_data_dir() -> PathBuf {
+pub(crate) fn local_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| {
@@ -101,7 +103,7 @@ fn local_data_dir() -> PathBuf {
     base.join(APP_ID)
 }
 
-fn engine_cache_dir() -> PathBuf {
+pub(crate) fn engine_cache_dir() -> PathBuf {
     local_data_dir().join("bin")
 }
 
@@ -338,7 +340,7 @@ fn ensure_engine_extracted(choice: EngineChoice) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-fn is_host_running() -> bool {
+pub(crate) fn is_host_running() -> bool {
     let name = to_wide_null(SINGLE_INSTANCE_MUTEX);
     let h = unsafe { OpenMutexW(SYNCHRONIZE_ACCESS, 0, name.as_ptr()) };
     if h != 0 {
@@ -351,7 +353,7 @@ fn is_host_running() -> bool {
     }
 }
 
-fn signal_any_running_host_quit() {
+pub(crate) fn signal_any_running_host_quit() {
     // 1. Sinyal untuk Modern Engine (Named Pipe JSON)
     let pipe_w = to_wide_null(MODERN_PIPE_NAME);
     if unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 400) } != 0 {
@@ -473,6 +475,19 @@ fn main() {
     if args.iter().any(|a| a == "--uninstall") {
         let confirmed = args.iter().any(|a| a == "--confirmed");
         run_universal_uninstall(confirmed);
+        return;
+    }
+
+    if args.iter().any(|a| a == "--check-update") {
+        updater::run_manual_check_update();
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--swap-update") {
+        if let Some(target) = args.get(pos + 1) {
+            let expected_sha = args.get(pos + 2).map(|s| s.as_str());
+            updater::run_swap_update(std::path::Path::new(target), expected_sha);
+        }
         return;
     }
 

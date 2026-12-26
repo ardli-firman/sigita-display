@@ -1,0 +1,133 @@
+name: Release Sigita Display
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (contoh: v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag & version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if (-not ($tag -match '^v(\d+\.\d+\.\d+)$')) {
+            throw "Tag harus berformat vMAJOR.MINOR.PATCH (contoh: v1.0.1). Diterima: $tag"
+          }
+          $ver = $Matches[1]
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Building Sigita Display $tag (version $ver)"
+
+      - name: Stamp Cargo.toml versions from tag
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          foreach ($file in @("Cargo.toml", "legacy/Cargo.toml", "launcher/Cargo.toml")) {
+            $content = Get-Content $file -Raw
+            $updated = $content -replace '(?m)^version = "[0-9]+\.[0-9]+\.[0-9]+"', "version = `"$ver`""
+            Set-Content -Path $file -Value $updated -NoNewline
+          }
+
+      - name: Install Rust stable + Rust 1.77.2 (Windows 7 SP1 target)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup toolchain install 1.77.2 --profile minimal
+          rustc --version
+          rustc +1.77.2 --version
+
+      - name: Cache Cargo registry & git
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run unit tests (Modern & Legacy)
+        shell: pwsh
+        run: |
+          cargo test
+          Push-Location legacy
+          cargo +1.77.2 test
+          Pop-Location
+
+      - name: Build Modern Engine (GPUI Kit + WebView2)
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Build Legacy Engine (Rust 1.77.2 + Static CRT)
+        shell: pwsh
+        run: |
+          Push-Location legacy
+          cargo +1.77.2 build --release
+          Pop-Location
+
+      - name: Test & Build Universal Single-EXE Launcher
+        shell: pwsh
+        run: |
+          Push-Location launcher
+          cargo +1.77.2 test
+          cargo +1.77.2 build --release
+          Pop-Location
+
+      - name: Package dist/sigita-display.exe + SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "launcher/target/release/sigita-display.exe" "dist/sigita-display.exe" -Force
+
+          $exe = Get-Item "dist/sigita-display.exe"
+          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "dist/sigita-display.exe.sha256" -Value "$hash  sigita-display.exe" -NoNewline
+
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $manifest = @{
+            version      = $ver
+            tag          = $tag
+            asset_name   = "sigita-display.exe"
+            download_url = "https://github.com/${{ github.repository }}/releases/download/$tag/sigita-display.exe"
+            sha256       = $hash
+            size         = $exe.Length
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path "dist/update-manifest.json" -Value $manifest
+
+          Write-Host "Universal EXE : $($exe.FullName) ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
+          Write-Host "SHA-256       : $hash"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Sigita Display ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/sigita-display.exe
+            dist/sigita-display.exe.sha256
+            dist/update-manifest.json

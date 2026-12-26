@@ -185,6 +185,35 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn trigger_check_update(&mut self, cx: &mut Context<Self>) {
+        let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists());
+
+        match target_exe {
+            Some(exe) => match Command::new(exe).arg("--check-update").spawn() {
+                Ok(_) => {
+                    self.feedback = Some((
+                        false,
+                        "Mengecek rilis terbaru di GitHub secara manual...".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    self.feedback = Some((true, format!("Gagal membuka updater: {e}")));
+                }
+            },
+            None => {
+                self.feedback = Some((
+                    true,
+                    "Fitur Cek Update tersedia saat dijalankan dari sigita-display.exe Universal."
+                        .to_string(),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     fn launch_confirmed_uninstall(&mut self, cx: &mut Context<Self>) {
         let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
             .ok()
@@ -310,6 +339,14 @@ impl Render for SettingsView {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .child(
+                                Button::new("btn-check-update-top")
+                                    .small()
+                                    .label("Cek Update")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_check_update(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("btn-reload-top")
                                     .small()

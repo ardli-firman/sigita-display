@@ -30,8 +30,8 @@ use crate::instance::{self, IpcCommand, IpcResponse};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay;
 use crate::tray::{
-    TrayController, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS, MENU_PREVIEW_PRIMARY, MENU_QUIT,
-    MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
+    TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS,
+    MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
 };
 
 const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
@@ -364,6 +364,14 @@ impl HostState {
             MENU_PREVIEW_PRIMARY => {
                 self.preview_on_primary = !self.preview_on_primary;
                 self.sync_display_and_status(false);
+            }
+            MENU_CHECK_UPDATE => {
+                if let Ok(launcher) = std::env::var("SIGITA_LAUNCHER_EXE") {
+                    let p = std::path::PathBuf::from(launcher.trim());
+                    if p.exists() {
+                        let _ = Command::new(p).arg("--check-update").spawn();
+                    }
+                }
             }
             MENU_QUIT => self.shutdown_and_quit(),
             _ => {}

@@ -19,13 +19,16 @@ fn main() {
         .replace('\\', "/");
     let ico_str = ico_path.to_string_lossy().replace('\\', "/");
 
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let ver_comma = pkg_ver.replace('.', ",") + ",0";
+
     let rc_content = format!(
         r#"1 ICON "{ico_str}"
 1 24 "{manifest_str}"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION {ver_comma}
+PRODUCTVERSION {ver_comma}
 BEGIN
     BLOCK "StringFileInfo"
     BEGIN
@@ -33,9 +36,9 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sigita\0"
             VALUE "FileDescription", "Sigita Display Legacy (Windows 7 / 10 / 11)\0"
-            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "FileVersion", "{pkg_ver}.0\0"
             VALUE "ProductName", "Sigita Display\0"
-            VALUE "ProductVersion", "1.0.0.0\0"
+            VALUE "ProductVersion", "{pkg_ver}.0\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -28,6 +28,7 @@ pub const MENU_RELOAD: u32 = 102;
 pub const MENU_TOGGLE_DISPLAY: u32 = 103;
 pub const MENU_IDENTIFY_SCREENS: u32 = 104;
 pub const MENU_PREVIEW_PRIMARY: u32 = 105;
+pub const MENU_CHECK_UPDATE: u32 = 107;
 pub const MENU_QUIT: u32 = 106;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +173,9 @@ impl TrayController {
             AppendMenuW(hmenu, prev_flags, MENU_PREVIEW_PRIMARY as usize, prev_w.as_ptr());
 
             AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+
+            let update_w = to_wide_null("Cek Update (Manual)...");
+            AppendMenuW(hmenu, MF_STRING, MENU_CHECK_UPDATE as usize, update_w.as_ptr());
 
             let quit_w = to_wide_null("Keluar dari Sigita Display");
             AppendMenuW(hmenu, MF_STRING, MENU_QUIT as usize, quit_w.as_ptr());

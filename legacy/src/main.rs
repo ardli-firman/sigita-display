@@ -31,12 +31,12 @@ use crate::config::{
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
 use crate::overlay::StatusBackdrop;
 use crate::settings_wnd::{
-    WM_SETTINGS_APPLIED, WM_SETTINGS_IDENTIFY, WM_SETTINGS_PREVIEW_TOGGLE, WM_SETTINGS_RELOAD,
-    WM_SETTINGS_UNINSTALL,
+    WM_SETTINGS_APPLIED, WM_SETTINGS_CHECK_UPDATE, WM_SETTINGS_IDENTIFY,
+    WM_SETTINGS_PREVIEW_TOGGLE, WM_SETTINGS_RELOAD, WM_SETTINGS_UNINSTALL,
 };
 use crate::tray::{
-    TrayController, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS, MENU_PREVIEW_PRIMARY, MENU_QUIT,
-    MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
+    TrayController, MENU_CHECK_UPDATE, MENU_IDENTIFY_SCREENS, MENU_OPEN_SETTINGS,
+    MENU_PREVIEW_PRIMARY, MENU_QUIT, MENU_RELOAD, MENU_TOGGLE_DISPLAY, WM_TRAY_CALLBACK,
 };
 
 const TIMER_STARTUP_DELAY: usize = 1;
@@ -246,6 +246,7 @@ impl LegacyHost {
                 self.preview_on_primary = !self.preview_on_primary;
                 self.sync_display(false);
             }
+            MENU_CHECK_UPDATE => launch_manual_updater(),
             MENU_QUIT => self.shutdown(),
             _ => {}
         }
@@ -266,6 +267,15 @@ impl LegacyHost {
         unsafe {
             DestroyWindow(self.hwnd);
             PostQuitMessage(0);
+        }
+    }
+}
+
+fn launch_manual_updater() {
+    if let Ok(launcher) = std::env::var("SIGITA_LAUNCHER_EXE") {
+        let p = std::path::PathBuf::from(launcher.trim());
+        if p.exists() {
+            let _ = Command::new(p).arg("--check-update").spawn();
         }
     }
 }
@@ -456,6 +466,10 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Some(exe) = target {
                     let _ = Command::new(exe).arg("--uninstall").spawn();
                 }
+                0
+            }
+            WM_SETTINGS_CHECK_UPDATE => {
+                launch_manual_updater();
                 0
             }
             WM_DISPLAYCHANGE | WM_POWERBROADCAST => {

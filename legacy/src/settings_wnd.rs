@@ -33,6 +33,7 @@ pub const WM_SETTINGS_IDENTIFY: u32 = 0x8000 + 51;
 pub const WM_SETTINGS_PREVIEW_TOGGLE: u32 = 0x8000 + 52;
 pub const WM_SETTINGS_RELOAD: u32 = 0x8000 + 53;
 pub const WM_SETTINGS_UNINSTALL: u32 = 0x8000 + 54;
+pub const WM_SETTINGS_CHECK_UPDATE: u32 = 0x8000 + 55;
 
 const ID_LBL_STATUS: i32 = 1001;
 const ID_EDIT_URL: i32 = 1002;
@@ -53,6 +54,7 @@ const ID_BTN_RELOAD: i32 = 1016;
 const ID_BTN_SAVE: i32 = 1017;
 const ID_BTN_TRAY: i32 = 1018;
 const ID_BTN_UNINSTALL: i32 = 1019;
+const ID_BTN_CHECK_UPDATE: i32 = 1020;
 
 struct SettingsDialogState {
     hwnd: HWND,
@@ -211,7 +213,8 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     };
 
     // Header status
-    mk("STATIC", "Sigita Display — Legacy Edition (Windows 7 / 10 / 11)", 0, 0, 18, 14, 460, 22, 0, f_bold);
+    mk("STATIC", "Sigita Display — Legacy Edition (Windows 7 / 10 / 11)", 0, 0, 18, 14, 410, 22, 0, f_bold);
+    mk("BUTTON", "Cek Update", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 442, 10, 92, 28, ID_BTN_CHECK_UPDATE, f_reg);
     mk("BUTTON", "Reload", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 540, 10, 90, 28, ID_BTN_RELOAD, f_reg);
     mk("STATIC", "Status Live: ...", 0, 0, 18, 40, 610, 22, ID_LBL_STATUS, f_reg);
 
@@ -525,6 +528,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_UNINSTALL => {
                     if host_hwnd != 0 {
                         PostMessageW(host_hwnd, WM_SETTINGS_UNINSTALL, 0, 0);
+                    }
+                }
+                ID_BTN_CHECK_UPDATE => {
+                    if host_hwnd != 0 {
+                        PostMessageW(host_hwnd, WM_SETTINGS_CHECK_UPDATE, 0, 0);
                     }
                 }
                 _ => {}
