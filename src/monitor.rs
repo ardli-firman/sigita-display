@@ -412,8 +412,11 @@ pub fn resolve_target_monitor(
         }
         MonitorSelectionMode::Specific => {
             if let Some(ref pref_id) = config.preferred_monitor_id {
-                // 1. Cocokkan berdasarkan hardware device_id (EDID/CCD path)
-                if let Some(m) = monitors.iter().find(|m| &m.device_id == pref_id) {
+                // 1. Cocokkan berdasarkan hardware device_id (EDID/CCD path), tetap lindungi layar utama!
+                if let Some(m) = monitors
+                    .iter()
+                    .find(|m| !m.is_primary && &m.device_id == pref_id)
+                {
                     return Some(m.clone());
                 }
             }
@@ -489,6 +492,28 @@ mod tests {
         // Preview manual di layar utama tetap harus bekerja
         let preview = resolve_target_monitor(&monitors, &cfg, true).unwrap();
         assert!(preview.is_primary);
+    }
+
+    #[test]
+    fn specific_mode_never_hijacks_monitor_if_it_becomes_primary() {
+        // Skenario: TV ruang tunggu yang sebelumnya dipilih di mode Specific berubah menjadi
+        // satu-satunya monitor (Primary) karena monitor kasir dilepas / diganti primary.
+        let monitors = vec![sample_monitor(
+            1,
+            true,
+            "EDID_TV_WAIT",
+            "Samsung TV Antrian",
+            "NVIDIA GeForce GT 1030",
+        )];
+        let cfg = AppConfig {
+            monitor_mode: MonitorSelectionMode::Specific,
+            preferred_monitor_id: Some("EDID_TV_WAIT".to_string()),
+            preferred_monitor_label: Some("Samsung TV Antrian".to_string()),
+            ..AppConfig::default()
+        };
+        assert!(resolve_target_monitor(&monitors, &cfg, false).is_none());
+        // Preview manual tetap diizinkan
+        assert!(resolve_target_monitor(&monitors, &cfg, true).is_some());
     }
 
     #[test]

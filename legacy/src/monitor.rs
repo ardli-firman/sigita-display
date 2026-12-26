@@ -376,7 +376,10 @@ pub fn resolve_target_monitor(
         MonitorSelectionMode::AutoSecondary => monitors.iter().find(|m| !m.is_primary).cloned(),
         MonitorSelectionMode::Specific => {
             if let Some(ref pref_id) = config.preferred_monitor_id {
-                if let Some(m) = monitors.iter().find(|m| &m.device_id == pref_id) {
+                if let Some(m) = monitors
+                    .iter()
+                    .find(|m| !m.is_primary && &m.device_id == pref_id)
+                {
                     return Some(m.clone());
                 }
             }
@@ -452,5 +455,24 @@ mod tests {
         let cfg = AppConfig::default();
         let target = resolve_target_monitor(&mons, &cfg, false).unwrap();
         assert_eq!(target.device_id, "M2");
+    }
+
+    #[test]
+    fn specific_mode_never_hijacks_monitor_if_it_becomes_primary() {
+        let mons = vec![mk(
+            1,
+            true,
+            "M2",
+            "TV Ruang Tunggu",
+            "NVIDIA GeForce GT 710",
+        )];
+        let cfg = AppConfig {
+            monitor_mode: MonitorSelectionMode::Specific,
+            preferred_monitor_id: Some("M2".to_string()),
+            preferred_monitor_label: Some("TV Ruang Tunggu".to_string()),
+            ..AppConfig::default()
+        };
+        assert!(resolve_target_monitor(&mons, &cfg, false).is_none());
+        assert!(resolve_target_monitor(&mons, &cfg, true).is_some());
     }
 }

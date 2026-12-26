@@ -102,15 +102,18 @@ impl NavigationTracker {
     }
 
     pub fn on_navigation_starting(&mut self, navigation_id: u64) -> NavOrigin {
-        let origin = NavOrigin {
+        let candidate = NavOrigin {
             generation: self.current_generation,
             is_status_page: self.showing_status_page,
         };
-        if navigation_id != 0 {
-            self.origins.insert(navigation_id, origin);
-            while self.origins.len() > Self::MAX_TRACKED_ORIGINS {
-                let _ = self.origins.pop_first();
-            }
+        if navigation_id == 0 {
+            return candidate;
+        }
+        // HTTP redirect dapat memicu NavigationStarting berkali-kali dengan NavigationId sama;
+        // pertahankan origin pertama agar redirect navigasi lama tidak ter-rebind ke generasi baru.
+        let origin = *self.origins.entry(navigation_id).or_insert(candidate);
+        while self.origins.len() > Self::MAX_TRACKED_ORIGINS {
+            let _ = self.origins.pop_first();
         }
         origin
     }
@@ -805,5 +808,27 @@ mod tests {
         assert!(tracker.origins.len() <= NavigationTracker::MAX_TRACKED_ORIGINS);
         assert!(tracker.on_navigation_completed(1).is_none());
         assert!(tracker.on_navigation_completed(100).is_some());
+    }
+
+    #[test]
+    fn redirect_navigation_starting_with_same_id_keeps_first_origin() {
+        let mut tracker = NavigationTracker::default();
+
+        // Navigasi #1 mulai (gen 1, nav_id=101)
+        tracker.begin_navigation();
+        assert_eq!(tracker.on_navigation_starting(101).generation, 1);
+
+        // Navigasi #2 mulai (gen 2, nav_id=102)
+        tracker.begin_navigation();
+        assert_eq!(tracker.on_navigation_starting(102).generation, 2);
+
+        // Redirect pada nav_id=101 memicu NavigationStarting ulang saat current_generation == 2
+        let redirected = tracker.on_navigation_starting(101);
+        assert_eq!(redirected.generation, 1);
+
+        // Saat nav_id=101 selesai, generasinya harus tetap 1 (bukan tertimpa 2!)
+        let completed = tracker.on_navigation_completed(101).unwrap();
+        assert_eq!(completed.generation, 1);
+        assert_ne!(Some(completed.generation), tracker.active_generation());
     }
 }
