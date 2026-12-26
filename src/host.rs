@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    IsIconic, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, MSG, SW_RESTORE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -506,7 +506,9 @@ impl HostState {
                     unsafe {
                         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) {
                             if !hwnd.is_invalid() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                if IsIconic(hwnd).as_bool() {
+                                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                                }
                                 let _ = SetForegroundWindow(hwnd);
                                 return;
                             }
@@ -972,8 +974,11 @@ unsafe extern "system" fn host_wnd_proc(
                             );
                             state.sync_display_and_status(false);
                         } else if state.display.is_visible() && state.config.always_on_top {
-                            // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus agar tidak tertutup Taskbar/popup
-                            state.display.enforce_always_on_top(true);
+                            // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus;
+                            // saat Preview atau overlay Identifikasi aktif, hanya pulihkan jika WS_EX_TOPMOST sempat hilang.
+                            let force_zorder =
+                                !state.preview_on_primary && !overlay::is_identify_active();
+                            state.display.enforce_always_on_top(true, force_zorder);
                         }
                     }
                     TIMER_RECONNECT => {

@@ -156,21 +156,28 @@ pub fn open_or_focus_settings(
 }
 
 pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
-    DIALOG_STATE.with(|s| {
-        if let Some(ref mut st) = *s.borrow_mut() {
-            st.preview_on_primary = preview_on_primary;
-            set_ctrl_text(st.hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
-            set_ctrl_text(
-                st.hwnd,
-                ID_BTN_PREVIEW,
-                if preview_on_primary {
-                    "Matikan Preview"
-                } else {
-                    "Preview Layar Utama"
-                },
-            );
+    // Lepaskan RefCell borrow SEBELUM memanggil Win32 SetWindowTextW (SendMessageW)
+    let hwnd = DIALOG_STATE.with(|s| {
+        if let Ok(mut borrow) = s.try_borrow_mut() {
+            if let Some(ref mut st) = *borrow {
+                st.preview_on_primary = preview_on_primary;
+                return st.hwnd;
+            }
         }
+        0
     });
+    if hwnd != 0 {
+        set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
+        set_ctrl_text(
+            hwnd,
+            ID_BTN_PREVIEW,
+            if preview_on_primary {
+                "Matikan Preview"
+            } else {
+                "Preview Layar Utama"
+            },
+        );
+    }
 }
 
 pub fn destroy_settings_if_open() {

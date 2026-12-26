@@ -13,10 +13,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+    GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_NCCREATE,
+    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::autostart::to_wide_null;
@@ -26,6 +26,10 @@ static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 const OVERLAY_CLASS: &str = "SigitaLegacyIdentifyOverlay";
 const STATUS_CLASS: &str = "SigitaLegacyReconnectScreen";
 const TIMER_CLOSE_ID: usize = 9001;
+
+pub fn is_identify_active() -> bool {
+    OVERLAY_ACTIVE.load(Ordering::SeqCst)
+}
 
 struct OverlayPayload {
     index: usize,
@@ -305,10 +309,36 @@ impl StatusBackdrop {
                 d.url = url.to_string();
                 d.detail = detail.to_string();
             }
+            if !self.visible {
+                // Pindahkan & resize dalam keadaan tersembunyi dulu agar tidak sempat berkedip di (0,0) Layar Utama
+                SetWindowPos(
+                    self.hwnd,
+                    0,
+                    monitor.rect.left,
+                    monitor.rect.top,
+                    monitor.rect.width(),
+                    monitor.rect.height(),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            let is_topmost_now =
+                (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST as isize)) != 0;
+            if !always_on_top && is_topmost_now {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             let z = if always_on_top {
                 HWND_TOPMOST
             } else {
-                HWND_NOTOPMOST
+                HWND_TOP
             };
             SetWindowPos(
                 self.hwnd,
@@ -319,7 +349,6 @@ impl StatusBackdrop {
                 monitor.rect.height(),
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             InvalidateRect(self.hwnd, null(), 1);
         }
         self.visible = true;

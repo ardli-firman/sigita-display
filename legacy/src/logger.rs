@@ -64,7 +64,8 @@ pub fn log_line(level: &str, msg: &str) {
     }
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(file, "[{}] [{}] {}", now_timestamp(), level, msg);
+        // Gunakan CRLF (\r\n) agar terbaca rapi di Notepad Windows 7 SP1!
+        let _ = write!(file, "[{}] [{}] {}\r\n", now_timestamp(), level, msg);
     }
 }
 

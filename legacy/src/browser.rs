@@ -23,9 +23,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_THICKFRAME,
+    GWL_STYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::autostart::to_wide_null;
@@ -411,7 +411,12 @@ impl BrowserDisplay {
     }
 
     /// Menjaga posisi browser pada monitor target TANPA mencuri fokus dari layar utama petugas!
-    pub fn enforce_monitor_bounds(&mut self, monitor: &MonitorInfo, always_on_top: bool) {
+    pub fn enforce_monitor_bounds(
+        &mut self,
+        monitor: &MonitorInfo,
+        always_on_top: bool,
+        force_reassert_zorder: bool,
+    ) {
         self.last_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
 
@@ -423,7 +428,12 @@ impl BrowserDisplay {
         }
 
         if self.browser_hwnd != 0 {
-            pin_hwnd_no_activate(self.browser_hwnd, monitor, always_on_top);
+            pin_hwnd_no_activate(
+                self.browser_hwnd,
+                monitor,
+                always_on_top,
+                force_reassert_zorder,
+            );
         }
     }
 
@@ -482,7 +492,12 @@ impl Drop for BrowserDisplay {
     }
 }
 
-fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) {
+fn pin_hwnd_no_activate(
+    hwnd: HWND,
+    monitor: &MonitorInfo,
+    always_on_top: bool,
+    force_reassert_zorder: bool,
+) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let target_style = (style & !((WS_CAPTION | WS_THICKFRAME) as isize)) | (WS_POPUP as isize);
@@ -514,7 +529,7 @@ fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) 
 
         if !style_changed && !ex_changed && !z_changed && !rect_changed && !is_minimized && is_visible
         {
-            if always_on_top {
+            if always_on_top && force_reassert_zorder {
                 // Tegaskan ulang posisi HWND_TOPMOST tanpa mencuri fokus agar Taskbar/popup tidak menimpa
                 SetWindowPos(
                     hwnd,
@@ -533,10 +548,22 @@ fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) 
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
+        if !always_on_top && is_topmost_now {
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+
         let z = if always_on_top {
             HWND_TOPMOST
         } else {
-            HWND_NOTOPMOST
+            HWND_TOP
         };
         let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
         if style_changed || ex_changed {

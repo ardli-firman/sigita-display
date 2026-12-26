@@ -1,4 +1,5 @@
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
     component::{
@@ -45,6 +46,8 @@ pub fn run_settings_window() {
         });
 }
 
+const LOG_PREVIEW_LINES: usize = 60;
+
 struct SettingsView {
     config: AppConfig,
     monitors: Vec<MonitorInfo>,
@@ -74,7 +77,43 @@ impl SettingsView {
 
         let monitors = enumerate_monitors();
         let status = fetch_live_status();
-        let log_preview = app_info::read_recent_host_logs(50);
+        let log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+
+        // Sinkronkan ulang status, log, dan display_enabled (mis. setelah Ctrl+Alt+Shift+S atau aksi Tray)
+        // setiap kali jendela Pengaturan kembali aktif/fokus tanpa menimpa editan form lain.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.sync_on_window_focus(cx);
+            }
+        })
+        .detach();
+
+        // Pendamping ringan (800ms): pantau perubahan metadata runtime_status.json agar UI tetap
+        // tersinkron walau jendela Pengaturan tidak pernah kehilangan fokus (karena Display memakai
+        // SW_SHOWNOACTIVATE/SWP_NOACTIVATE), misalnya saat Preview langsung ditutup via Ctrl+Alt+Shift+S!
+        let status_file = app_info::status_path();
+        let initial_sig = file_mtime_sig(&status_file);
+        cx.spawn(async move |this, cx| {
+            let mut last_sig = initial_sig;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let cur_sig = file_mtime_sig(&status_file);
+                if cur_sig != last_sig {
+                    last_sig = cur_sig;
+                    if this
+                        .update(cx, |view, cx| {
+                            view.sync_on_window_focus(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
 
         Self {
             config,
@@ -87,11 +126,22 @@ impl SettingsView {
         }
     }
 
+    fn sync_on_window_focus(&mut self, cx: &mut Context<Self>) {
+        let prev_enabled = self.status.display_enabled;
+        let latest_status = fetch_live_status();
+        if latest_status.display_enabled != prev_enabled {
+            self.config.display_enabled = latest_status.display_enabled;
+        }
+        self.status = latest_status;
+        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+        cx.notify();
+    }
+
     fn refresh_monitors_and_status(&mut self, cx: &mut Context<Self>) {
         self.monitors = enumerate_monitors();
         self.status = fetch_live_status();
         self.config.display_enabled = self.status.display_enabled;
-        self.log_preview = app_info::read_recent_host_logs(50);
+        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
         self.feedback = Some((
             false,
             format!("{} layar terdeteksi & status diperbarui.", self.monitors.len()),
@@ -100,7 +150,7 @@ impl SettingsView {
     }
 
     fn refresh_logs(&mut self, cx: &mut Context<Self>) {
-        self.log_preview = app_info::read_recent_host_logs(60);
+        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
         cx.notify();
     }
 
@@ -159,14 +209,14 @@ impl SettingsView {
         match instance::send_command(&IpcCommand::ApplyConfig) {
             Ok(_) => {
                 self.status = fetch_live_status();
-                self.log_preview = app_info::read_recent_host_logs(50);
+                self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 self.feedback = Some((
                     false,
                     "Pengaturan berhasil disimpan dan diterapkan ke layar antrian.".to_string(),
                 ));
             }
             Err(_) => {
-                self.log_preview = app_info::read_recent_host_logs(50);
+                self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 self.feedback = Some((
                     false,
                     "Pengaturan tersimpan. Jalankan Sigita Display untuk menampilkan antrian."
@@ -232,7 +282,7 @@ impl SettingsView {
         match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: next }) {
             Ok(_) => {
                 self.status = fetch_live_status();
-                self.log_preview = app_info::read_recent_host_logs(50);
+                self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 self.feedback = Some((
                     false,
                     if next {
@@ -325,6 +375,11 @@ impl SettingsView {
             }
         }
     }
+}
+
+fn file_mtime_sig(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 fn fetch_live_status() -> RuntimeStatus {
@@ -1052,17 +1107,22 @@ impl Render for SettingsView {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_h(px(190.0))
-                                    .p_2p5()
+                                    .h(px(190.0))
                                     .rounded_md()
                                     .bg(rgb(0x020617))
                                     .border_1()
                                     .border_color(border)
-                                    .overflow_y_scrollbar()
-                                    .font_family("Consolas")
-                                    .text_xs()
-                                    .text_color(rgb(0x94a3b8))
-                                    .child(self.log_preview.clone()),
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .p_2p5()
+                                            .overflow_y_scrollbar()
+                                            .font_family("Consolas")
+                                            .text_xs()
+                                            .text_color(rgb(0x94a3b8))
+                                            .child(self.log_preview.clone()),
+                                    ),
                             ),
                     )
                     // --- Inline Uninstall Confirmation Bar ---

@@ -26,6 +26,10 @@ static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 const OVERLAY_CLASS: &str = "SigitaDisplayIdentifyOverlay";
 const TIMER_CLOSE_ID: usize = 9001;
 
+pub fn is_identify_active() -> bool {
+    OVERLAY_ACTIVE.load(Ordering::SeqCst)
+}
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }

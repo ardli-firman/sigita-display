@@ -310,8 +310,9 @@ impl LegacyHost {
             }
         } else {
             self.backdrop.hide();
+            let force_zorder = !self.preview_on_primary && !overlay::is_identify_active();
             self.browser
-                .enforce_monitor_bounds(&monitor, self.config.always_on_top);
+                .enforce_monitor_bounds(&monitor, self.config.always_on_top, force_zorder);
             let (kind, text) = if self.preview_on_primary {
                 (
                     DisplayStateKind::PreviewPrimary,
@@ -560,13 +561,22 @@ fn main() {
     }
 
     // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S (Win7 SP1 / Win10 / Win11)
-    unsafe {
-        let _ = RegisterHotKey(
+    let hotkey_ok = unsafe {
+        RegisterHotKey(
             hwnd,
             HOTKEY_EMERGENCY_HIDE,
             MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
             b'S' as u32,
-        );
+        ) != 0
+    };
+    if hotkey_ok {
+        logger::info(&format!(
+            "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif."
+        ));
+    } else {
+        logger::warn(&format!(
+            "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} gagal didaftarkan (mungkin dipakai aplikasi lain)."
+        ));
     }
 
     // Watchdog 2.5 detik: cek perubahan topologi monitor & jaga posisi tanpa mencuri fokus
@@ -749,8 +759,13 @@ unsafe extern "system" fn host_wnd_proc(
                                 host.preview_on_primary,
                             ) {
                                 if host.browser.is_running() {
-                                    host.browser
-                                        .enforce_monitor_bounds(&mon, host.config.always_on_top);
+                                    let force_zorder =
+                                        !host.preview_on_primary && !overlay::is_identify_active();
+                                    host.browser.enforce_monitor_bounds(
+                                        &mon,
+                                        host.config.always_on_top,
+                                        force_zorder,
+                                    );
                                 } else {
                                     // Browser sempat tertutup -> hidupkan ulang otomatis tanpa reset health
                                     host.sync_display(false, false);

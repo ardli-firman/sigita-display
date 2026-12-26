@@ -28,8 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     PostMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
-    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_CLOSE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app_info;
@@ -459,11 +460,16 @@ impl DisplayWindow {
 
     /// Menegaskan ulang status `HWND_TOPMOST` secara berkala (tanpa mencuri fokus) agar
     /// Taskbar atau jendela lain tidak menimpa display ketika `always_on_top = true`.
-    pub fn enforce_always_on_top(&self, always_on_top: bool) {
+    /// Bila `force_reassert_zorder == false` (misalnya saat Preview atau overlay Identifikasi aktif),
+    /// hanya pulihkan jika flag `WS_EX_TOPMOST` benar-benar sempat hilang agar menu/overlay tidak tertimpa.
+    pub fn enforce_always_on_top(&self, always_on_top: bool, force_reassert_zorder: bool) {
         if !self.is_visible || !always_on_top {
             return;
         }
         let had_topmost = self.is_actually_topmost();
+        if !force_reassert_zorder && had_topmost {
+            return;
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -495,15 +501,25 @@ impl DisplayWindow {
         self.last_target_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
 
-        // Catatan Win32:
-        // 1. Tampilkan window dulu (SW_SHOWNOACTIVATE) sebelum SetWindowPos(HWND_TOPMOST)
-        //    agar Windows 10/11 menerapkan WS_EX_TOPMOST dengan konsisten.
-        // 2. HWND_NOTOPMOST tidak mengubah z-order jika jendela sudah non-topmost,
-        //    jadi lepas topmost dulu (bila sebelumnya topmost), lalu gunakan HWND_TOP (+ SWP_NOACTIVATE)
-        //    agar Preview/Display langsung naik terlihat tanpa mencuri fokus.
+        // Urutan Win32 anti-flash & reliable topmost:
+        // 1. Jika belum visible, pindahkan & resize window dalam keadaan tersembunyi dulu ke koordinat
+        //    monitor target (SWP_NOZORDER | SWP_NOACTIVATE tanpa SWP_SHOWWINDOW) agar tidak sempat
+        //    berkedip di koordinat lama (0,0 Layar Utama).
+        // 2. Tampilkan dengan SW_SHOWNOACTIVATE.
+        // 3. Terapkan Z-order: lepas HWND_NOTOPMOST bila sebelumnya topmost dan sekarang false,
+        //    lalu naikkan dengan HWND_TOPMOST (atau HWND_TOP saat non-topmost).
         if needs_move {
             unsafe {
                 if !self.is_visible {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        monitor.rect.left,
+                        monitor.rect.top,
+                        monitor.rect.width(),
+                        monitor.rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
                 if !always_on_top && (was_always_on_top || actual_topmost_before) {
@@ -552,7 +568,7 @@ impl DisplayWindow {
                 actual_topmost_after
             );
         } else if always_on_top {
-            self.enforce_always_on_top(true);
+            self.enforce_always_on_top(true, false);
         }
     }
 

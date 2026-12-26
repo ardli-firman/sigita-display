@@ -43,3 +43,7 @@ description: Guardrails arsitektur, kompatibilitas Windows 7/10/11, dan invarian
 ## 6. PowerShell & CI Hygiene
 - Di Windows PowerShell 5.1 dan `.github/workflows/release.yml`, periksa `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }` setelah setiap perintah Cargo/native agar kegagalan tes tidak tertimpa perintah berikutnya.
 - Saat membuat file JSON uji dari PowerShell 5.1 untuk dibaca Rust (`serde_json`), jangan pakai `Set-Content -Encoding UTF8` (menulis UTF-8 BOM); gunakan `[System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))`.
+
+## 7. Review Independen via Subagent (Wajib)
+- Setiap kali ada update, bugfix, atau perubahan fitur, **wajib** spawn subagent reviewer independen (read-only / tanpa mengubah source code utama) untuk mengaudit diff, edge case Win32/WebView2/Win7, dan kepatuhan terhadap seluruh guardrail di `AGENTS.md` sebelum perubahan dianggap tuntas atau dirilis.
+
