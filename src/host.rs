@@ -323,62 +323,94 @@ impl HostState {
     }
 
     fn handle_nav_result(&mut self) {
-        let Some(info) = self.display.take_last_nav_info() else {
-            return;
-        };
+        while let Some(info) = self.display.take_last_nav_info() {
+            if info.is_status_page {
+                continue;
+            }
 
-        if info.is_status_page {
-            return;
-        }
+            // Validasi ulang topologi monitor secara LIVE (bukan cache self.monitors)
+            // agar jika kabel HDMI/VGA dicabut sebelum debounce 600ms selesai, status
+            // tidak pernah sempat berubah menjadi Active!
+            let live_monitors = enumerate_monitors();
+            let live_sig = topology_signature(&live_monitors);
+            let topology_changed = live_sig != self.last_topology_sig;
+            if topology_changed {
+                self.monitors = live_monitors;
+                self.last_topology_sig = live_sig;
+                self.status.monitor_count = self.monitors.len();
+            }
 
-        // Validasi ulang: abaikan callback navigasi lama jika display sudah disembunyikan,
-        // preview dimatikan, atau monitor target sudah terlepas saat halaman masih dimuat!
-        let current_target =
-            resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary);
-        if !should_accept_nav_result(
-            self.display.is_visible(),
-            current_target.is_some(),
-            info.generation,
-            self.display.active_nav_generation(),
-        ) {
-            tracing::info!(
-                "Mengabaikan callback navigasi lama (gen={}, active_gen={:?}, visible={}).",
+            let current_target =
+                resolve_target_monitor(&self.monitors, &self.config, self.preview_on_primary);
+
+            if !should_accept_nav_result(
+                self.display.is_visible(),
+                current_target.is_some(),
                 info.generation,
                 self.display.active_nav_generation(),
-                self.display.is_visible()
-            );
+            ) {
+                tracing::info!(
+                    "Mengabaikan callback navigasi lama (nav_id={}, gen={}, active_gen={:?}, visible={}, has_target={}).",
+                    info.navigation_id,
+                    info.generation,
+                    self.display.active_nav_generation(),
+                    self.display.is_visible(),
+                    current_target.is_some()
+                );
+
+                // Jika monitor target ternyata sudah terlepas saat navigasi berlangsung,
+                // segera sembunyikan display tanpa menunggu timer debounce 600ms.
+                if current_target.is_none() && self.display.is_visible() {
+                    self.cancel_reconnect_timer();
+                    self.navigation_pending = false;
+                    self.display.hide();
+                    apply_prevent_sleep(false);
+                    self.set_status(
+                        DisplayStateKind::WaitingForSecondScreen,
+                        "Menunggu layar kedua tersambung...".to_string(),
+                        None,
+                        None,
+                        None,
+                    );
+                } else if self.display.active_nav_generation().is_none() {
+                    self.navigation_pending = false;
+                }
+                continue;
+            }
+
+            let target_mon = current_target.unwrap();
+            if topology_changed {
+                self.display
+                    .show_on_monitor(&target_mon, self.config.always_on_top);
+            }
             self.navigation_pending = false;
-            return;
-        }
 
-        let target_mon = current_target.unwrap();
-        self.navigation_pending = false;
-
-        if info.success {
-            self.is_reconnecting = false;
-            self.webview_recovery_attempts = 0;
-            self.cancel_reconnect_timer();
-            let mon_label = target_mon.short_label();
-            let adapter = format!("{} ({})", target_mon.adapter_name, target_mon.connector);
-            let (kind, text) = if self.preview_on_primary {
-                (
-                    DisplayStateKind::PreviewPrimary,
-                    format!("Preview aktif di {mon_label}"),
-                )
-            } else {
-                (
-                    DisplayStateKind::Active,
-                    format!("Aktif di {mon_label}"),
-                )
-            };
-            self.set_status(kind, text, Some(mon_label), Some(adapter), None);
-        } else if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
-            tracing::warn!(
-                "Navigasi ke '{}' gagal (kode WebError={}), menjadwalkan auto-reconnect...",
-                url,
-                info.error_status
-            );
-            self.schedule_reconnect(&url, info.error_status);
+            if info.success {
+                self.is_reconnecting = false;
+                self.webview_recovery_attempts = 0;
+                self.cancel_reconnect_timer();
+                let mon_label = target_mon.short_label();
+                let adapter = format!("{} ({})", target_mon.adapter_name, target_mon.connector);
+                let (kind, text) = if self.preview_on_primary {
+                    (
+                        DisplayStateKind::PreviewPrimary,
+                        format!("Preview aktif di {mon_label}"),
+                    )
+                } else {
+                    (
+                        DisplayStateKind::Active,
+                        format!("Aktif di {mon_label}"),
+                    )
+                };
+                self.set_status(kind, text, Some(mon_label), Some(adapter), None);
+            } else if let Ok(url) = normalize_and_validate_url(&self.config.queue_url) {
+                tracing::warn!(
+                    "Navigasi ke '{}' gagal (kode WebError={}), menjadwalkan auto-reconnect...",
+                    url,
+                    info.error_status
+                );
+                self.schedule_reconnect(&url, info.error_status);
+            }
         }
     }
 

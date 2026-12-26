@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
@@ -7,13 +8,14 @@ use std::rc::Rc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2ProcessFailedEventArgs,
-    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2ProcessFailedEventArgs, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
     wait_with_pump, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationCompletedEventHandler,
-    ProcessFailedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -45,10 +47,84 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[derive(Debug, Clone)]
 pub struct NavEventInfo {
+    pub navigation_id: u64,
     pub success: bool,
     pub error_status: i32,
     pub is_status_page: bool,
     pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavOrigin {
+    pub generation: u64,
+    pub is_status_page: bool,
+}
+
+/// Melacak keterikatan antara WebView2 `NavigationId` (saat `NavigationStarting`)
+/// dengan generasi navigasi & jenis halaman (status vs antrian) sehingga callback
+/// `NavigationCompleted` yang datang tumpang tindih/terlambat tidak pernah terbaca
+/// sebagai generasi navigasi yang lebih baru.
+#[derive(Debug, Default)]
+pub struct NavigationTracker {
+    current_generation: u64,
+    active_generation: Option<u64>,
+    showing_status_page: bool,
+    origins: BTreeMap<u64, NavOrigin>,
+}
+
+impl NavigationTracker {
+    const MAX_TRACKED_ORIGINS: usize = 64;
+
+    pub fn begin_navigation(&mut self) -> u64 {
+        let next = self.current_generation.wrapping_add(1).max(1);
+        self.current_generation = next;
+        self.active_generation = Some(next);
+        self.showing_status_page = false;
+        next
+    }
+
+    pub fn begin_status_page(&mut self) {
+        self.showing_status_page = true;
+    }
+
+    pub fn cancel_active(&mut self) {
+        let next = self.current_generation.wrapping_add(1).max(1);
+        self.current_generation = next;
+        self.active_generation = None;
+    }
+
+    pub fn reset(&mut self) {
+        let next = self.current_generation.wrapping_add(1).max(1);
+        self.current_generation = next;
+        self.active_generation = None;
+        self.showing_status_page = false;
+        self.origins.clear();
+    }
+
+    pub fn on_navigation_starting(&mut self, navigation_id: u64) -> NavOrigin {
+        let origin = NavOrigin {
+            generation: self.current_generation,
+            is_status_page: self.showing_status_page,
+        };
+        if navigation_id != 0 {
+            self.origins.insert(navigation_id, origin);
+            while self.origins.len() > Self::MAX_TRACKED_ORIGINS {
+                let _ = self.origins.pop_first();
+            }
+        }
+        origin
+    }
+
+    pub fn on_navigation_completed(&mut self, navigation_id: u64) -> Option<NavOrigin> {
+        if navigation_id == 0 {
+            return None;
+        }
+        self.origins.remove(&navigation_id)
+    }
+
+    pub fn active_generation(&self) -> Option<u64> {
+        self.active_generation
+    }
 }
 
 /// Mengaktifkan atau menonaktifkan pencegahan sleep/screensaver Windows saat display antrian aktif.
@@ -70,10 +146,8 @@ pub struct DisplayWindow {
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     current_url: String,
-    showing_status_page: Rc<RefCell<bool>>,
-    nav_generation: Rc<Cell<u64>>,
-    active_nav_generation: Option<u64>,
-    last_nav_info: Rc<RefCell<Option<NavEventInfo>>>,
+    nav_tracker: Rc<RefCell<NavigationTracker>>,
+    pending_nav_events: Rc<RefCell<VecDeque<NavEventInfo>>>,
     is_visible: bool,
     last_target_monitor: Option<MonitorInfo>,
     always_on_top: bool,
@@ -128,10 +202,8 @@ impl DisplayWindow {
             controller: None,
             webview: None,
             current_url: String::new(),
-            showing_status_page: Rc::new(RefCell::new(false)),
-            nav_generation: Rc::new(Cell::new(0)),
-            active_nav_generation: None,
-            last_nav_info: Rc::new(RefCell::new(None)),
+            nav_tracker: Rc::new(RefCell::new(NavigationTracker::default())),
+            pending_nav_events: Rc::new(RefCell::new(VecDeque::new())),
             is_visible: false,
             last_target_monitor: None,
             always_on_top: false,
@@ -153,7 +225,7 @@ impl DisplayWindow {
     }
 
     pub fn take_last_nav_info(&self) -> Option<NavEventInfo> {
-        self.last_nav_info.borrow_mut().take()
+        self.pending_nav_events.borrow_mut().pop_front()
     }
 
     pub fn is_visible(&self) -> bool {
@@ -165,7 +237,7 @@ impl DisplayWindow {
     }
 
     pub fn active_nav_generation(&self) -> Option<u64> {
-        self.active_nav_generation
+        self.nav_tracker.borrow().active_generation()
     }
 
     /// Membuat atau membuat ulang instance WebView2 (berguna saat boot maupun recovery GPU/crash).
@@ -252,20 +324,43 @@ impl DisplayWindow {
             }
         }
 
+        // Pasang event NavigationStarting agar setiap NavigationId langsung terikat ke
+        // generasi & tipe halaman saat navigasi dimulai (tahan overlap/stale completion).
+        let tracker_start = self.nav_tracker.clone();
+        let nav_start_handler = NavigationStartingEventHandler::create(Box::new(
+            move |_webview, args: Option<ICoreWebView2NavigationStartingEventArgs>| {
+                if let Some(args) = args {
+                    let mut nav_id = 0u64;
+                    unsafe {
+                        let _ = args.NavigationId(&mut nav_id);
+                    }
+                    tracker_start.borrow_mut().on_navigation_starting(nav_id);
+                }
+                Ok(())
+            },
+        ));
+        let mut nav_start_token = 0i64;
+        unsafe {
+            let _ = webview.add_NavigationStarting(&nav_start_handler, &mut nav_start_token);
+        }
+
         // Pasang event NavigationCompleted untuk deteksi server LAN belum siap / auto-reconnect
         let host_hwnd_nav = self.host_hwnd;
-        let showing_status_nav = self.showing_status_page.clone();
-        let nav_gen_cb = self.nav_generation.clone();
-        let last_nav_info = self.last_nav_info.clone();
+        let tracker_done = self.nav_tracker.clone();
+        let pending_nav_events = self.pending_nav_events.clone();
         let nav_handler = NavigationCompletedEventHandler::create(Box::new(
             move |_webview, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
                 if let Some(args) = args {
                     let mut is_success = windows::core::BOOL(0);
                     let mut web_err = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+                    let mut nav_id = 0u64;
                     unsafe {
                         let _ = args.IsSuccess(&mut is_success);
                         let _ = args.WebErrorStatus(&mut web_err);
+                        let _ = args.NavigationId(&mut nav_id);
                     }
+
+                    let origin = tracker_done.borrow_mut().on_navigation_completed(nav_id);
 
                     // Abaikan cancel jika ada navigasi baru yang menimpa
                     if !is_success.as_bool()
@@ -274,13 +369,19 @@ impl DisplayWindow {
                         return Ok(());
                     }
 
-                    let is_status_page = *showing_status_nav.borrow();
-                    let generation = nav_gen_cb.get();
-                    *last_nav_info.borrow_mut() = Some(NavEventInfo {
+                    let Some(origin) = origin else {
+                        tracing::debug!(
+                            "Mengabaikan NavigationCompleted tanpa NavigationStarting terikat (nav_id={nav_id})."
+                        );
+                        return Ok(());
+                    };
+
+                    pending_nav_events.borrow_mut().push_back(NavEventInfo {
+                        navigation_id: nav_id,
                         success: is_success.as_bool(),
                         error_status: web_err.0,
-                        is_status_page,
-                        generation,
+                        is_status_page: origin.is_status_page,
+                        generation: origin.generation,
                     });
 
                     unsafe {
@@ -387,10 +488,8 @@ impl DisplayWindow {
 
     pub fn hide(&mut self) {
         // Batalkan generasi navigasi in-flight agar callback WebView2 lama tidak menimpa status setelah hide!
-        let next_gen = self.nav_generation.get().wrapping_add(1);
-        self.nav_generation.set(next_gen);
-        self.active_nav_generation = None;
-        *self.last_nav_info.borrow_mut() = None;
+        self.nav_tracker.borrow_mut().cancel_active();
+        self.pending_nav_events.borrow_mut().clear();
 
         if let Some(ref webview) = self.webview {
             unsafe {
@@ -416,13 +515,10 @@ impl DisplayWindow {
         let Some(ref webview) = self.webview else {
             return Err(anyhow!("WebView2 belum siap"));
         };
-        let next_gen = self.nav_generation.get().wrapping_add(1);
-        self.nav_generation.set(next_gen);
-        self.active_nav_generation = Some(next_gen);
-        *self.last_nav_info.borrow_mut() = None;
+        self.nav_tracker.borrow_mut().begin_navigation();
+        self.pending_nav_events.borrow_mut().clear();
 
         self.current_url = url.to_string();
-        *self.showing_status_page.borrow_mut() = false;
         let url_w = to_wide_null(url);
         unsafe {
             webview
@@ -438,6 +534,8 @@ impl DisplayWindow {
             return self.navigate(&url);
         }
         if let Some(ref webview) = self.webview {
+            self.nav_tracker.borrow_mut().begin_navigation();
+            self.pending_nav_events.borrow_mut().clear();
             unsafe {
                 webview.Reload().context("Gagal reload WebView2")?;
             }
@@ -450,7 +548,7 @@ impl DisplayWindow {
         let Some(ref webview) = self.webview else {
             return;
         };
-        *self.showing_status_page.borrow_mut() = true;
+        self.nav_tracker.borrow_mut().begin_status_page();
         let safe_url = html_escape(url);
         let reason = describe_web_error(err_code);
         let html = format!(
@@ -541,6 +639,8 @@ impl DisplayWindow {
     /// Sengaja TIDAK memanggil `navigate()` di sini agar pemanggil (`HostState::sync_display_and_status`)
     /// memastikan window ditampilkan di monitor target lalu menavigasi tepat 1 kali.
     pub fn recreate_after_crash(&mut self) -> Result<()> {
+        self.nav_tracker.borrow_mut().reset();
+        self.pending_nav_events.borrow_mut().clear();
         if let Some(ctrl) = self.controller.take() {
             unsafe {
                 let _ = ctrl.Close();
@@ -626,5 +726,84 @@ unsafe extern "system" fn display_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_navigations_keep_original_generation_by_navigation_id() {
+        let mut tracker = NavigationTracker::default();
+
+        // Navigasi #1 dimulai (gen 1) -> WebView2 menembakkan NavigationStarting(101)
+        let g1 = tracker.begin_navigation();
+        assert_eq!(g1, 1);
+        let o1 = tracker.on_navigation_starting(101);
+        assert_eq!(
+            o1,
+            NavOrigin {
+                generation: 1,
+                is_status_page: false
+            }
+        );
+
+        // Sebelum 101 selesai, navigasi #2 dimulai (gen 2) -> NavigationStarting(102)
+        let g2 = tracker.begin_navigation();
+        assert_eq!(g2, 2);
+        let o2 = tracker.on_navigation_starting(102);
+        assert_eq!(
+            o2,
+            NavOrigin {
+                generation: 2,
+                is_status_page: false
+            }
+        );
+
+        // Navigasi lama 101 selesai terlambat -> harus tetap terbaca sebagai gen 1 (BUKAN gen 2!)
+        let done1 = tracker.on_navigation_completed(101).unwrap();
+        assert_eq!(done1.generation, 1);
+        assert_ne!(Some(done1.generation), tracker.active_generation());
+
+        // Navigasi aktif 102 selesai -> cocok dengan active_generation (2)
+        let done2 = tracker.on_navigation_completed(102).unwrap();
+        assert_eq!(Some(done2.generation), tracker.active_generation());
+        assert!(!done2.is_status_page);
+    }
+
+    #[test]
+    fn status_page_completion_retains_status_flag_after_new_navigation_starts() {
+        let mut tracker = NavigationTracker::default();
+        tracker.begin_status_page();
+        tracker.on_navigation_starting(201);
+
+        // Retry navigasi antrian baru dimulai sebelum halaman status selesai
+        let g_live = tracker.begin_navigation();
+        tracker.on_navigation_starting(202);
+
+        // Halaman status 201 selesai belakangan -> tetap ditandai is_status_page = true
+        let done_status = tracker.on_navigation_completed(201).unwrap();
+        assert!(done_status.is_status_page);
+
+        // Halaman antrian 202 selesai -> is_status_page = false & gen cocok
+        let done_live = tracker.on_navigation_completed(202).unwrap();
+        assert!(!done_live.is_status_page);
+        assert_eq!(done_live.generation, g_live);
+    }
+
+    #[test]
+    fn untracked_navigation_id_is_ignored_and_map_is_bounded() {
+        let mut tracker = NavigationTracker::default();
+        tracker.begin_navigation();
+        assert!(tracker.on_navigation_completed(999).is_none());
+        assert!(tracker.on_navigation_completed(0).is_none());
+
+        for id in 1..=100 {
+            tracker.on_navigation_starting(id);
+        }
+        assert!(tracker.origins.len() <= NavigationTracker::MAX_TRACKED_ORIGINS);
+        assert!(tracker.on_navigation_completed(1).is_none());
+        assert!(tracker.on_navigation_completed(100).is_some());
     }
 }
