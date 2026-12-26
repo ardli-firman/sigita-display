@@ -52,7 +52,7 @@ impl Default for AppConfig {
             preferred_monitor_label: None,
             auto_start: true,
             startup_delay_secs: 4,
-            always_on_top: false,
+            always_on_top: true,
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
@@ -222,5 +222,14 @@ mod tests {
         let reparsed: AppConfig = serde_json::from_str(&reserialized).unwrap();
         assert_eq!(reparsed.browser_path, parsed.browser_path);
         assert_eq!(reparsed.extra.get("future_flag"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[test]
+    fn default_config_enables_always_on_top_and_autostart() {
+        let cfg = AppConfig::default();
+        assert!(cfg.always_on_top);
+        assert!(cfg.auto_start);
+        assert!(cfg.prevent_sleep);
+        assert!(cfg.display_enabled);
     }
 }

@@ -385,7 +385,7 @@ impl LegacyHost {
         );
     }
 
-    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+F12`):
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+H`):
     /// 1. Segera hentikan browser/backdrop terlebih dahulu agar layar petugas langsung bebas,
     /// 2. Simpan `display_enabled = false` ke disk dan laporkan bila penyimpanan gagal,
     /// 3. Buka jendela Pengaturan ke depan layar.

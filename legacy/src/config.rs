@@ -106,7 +106,7 @@ impl Default for AppConfig {
             preferred_monitor_label: None,
             auto_start: true,
             startup_delay_secs: 4,
-            always_on_top: false,
+            always_on_top: true,
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
@@ -237,5 +237,14 @@ mod tests {
             parse_host_port("https://antrian.local/display"),
             Some(("antrian.local".to_string(), 443))
         );
+    }
+
+    #[test]
+    fn default_config_enables_always_on_top_and_autostart() {
+        let cfg = AppConfig::default();
+        assert!(cfg.always_on_top);
+        assert!(cfg.auto_start);
+        assert!(cfg.prevent_sleep);
+        assert!(cfg.display_enabled);
     }
 }
