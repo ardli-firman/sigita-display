@@ -156,8 +156,15 @@ impl TrayController {
         status_line: &str,
         display_enabled: bool,
         preview_on_primary: bool,
+        emergency_hotkey: Option<&str>,
     ) -> Option<u32> {
-        show_context_menu_for_hwnd(self.hwnd, status_line, display_enabled, preview_on_primary)
+        show_context_menu_for_hwnd(
+            self.hwnd,
+            status_line,
+            display_enabled,
+            preview_on_primary,
+            emergency_hotkey,
+        )
     }
 
     pub fn show_balloon(&mut self, title: &str, body: &str) {
@@ -200,6 +207,7 @@ pub fn show_context_menu_for_hwnd(
     status_line: &str,
     display_enabled: bool,
     preview_on_primary: bool,
+    emergency_hotkey: Option<&str>,
 ) -> Option<u32> {
     unsafe {
         let hmenu = CreatePopupMenu().ok()?;
@@ -226,11 +234,14 @@ pub fn show_context_menu_for_hwnd(
         );
 
         let toggle_text = if display_enabled {
-            "Sembunyikan Layar Antrian\tCtrl+Alt+Shift+S"
+            match emergency_hotkey {
+                Some(hk) => format!("Sembunyikan Layar Antrian\t{hk}"),
+                None => "Sembunyikan Layar Antrian".to_string(),
+            }
         } else {
-            "Tampilkan Layar Antrian"
+            "Tampilkan Layar Antrian".to_string()
         };
-        let toggle_w = to_wide_null(toggle_text);
+        let toggle_w = to_wide_null(&toggle_text);
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,

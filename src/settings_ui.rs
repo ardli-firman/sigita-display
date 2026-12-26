@@ -48,6 +48,22 @@ pub fn run_settings_window() {
 
 const LOG_PREVIEW_LINES: usize = 60;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalTone {
+    Success,
+    Warning,
+    Error,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+struct ModalNotice {
+    tone: ModalTone,
+    title: String,
+    message: String,
+    confirm_preview: bool,
+}
+
 struct SettingsView {
     config: AppConfig,
     monitors: Vec<MonitorInfo>,
@@ -55,6 +71,8 @@ struct SettingsView {
     url_input: Entity<InputState>,
     log_preview: String,
     feedback: Option<(bool, String)>, // (is_error, message)
+    modal: Option<ModalNotice>,
+    modal_focus: FocusHandle,
     confirm_uninstall: bool,
 }
 
@@ -78,12 +96,29 @@ impl SettingsView {
         let monitors = enumerate_monitors();
         let status = fetch_live_status();
         let log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+        let modal_focus = cx.focus_handle();
+
+        // Jika jendela Pengaturan baru dibuka sesudah Emergency Hide yang gagal menyimpan config.json,
+        // langsung tampilkan modal peringatan agar user tidak melewatkan error tersebut.
+        let initial_modal = if status.state == DisplayStateKind::Hidden {
+            status.last_error.clone().map(|err| ModalNotice {
+                tone: ModalTone::Warning,
+                title: "Layar Disembunyikan — Gagal Menyimpan Konfigurasi".to_string(),
+                message: err,
+                confirm_preview: false,
+            })
+        } else {
+            None
+        };
+        if initial_modal.is_some() {
+            window.focus(&modal_focus, cx);
+        }
 
         // Sinkronkan ulang status, log, dan display_enabled (mis. setelah Ctrl+Alt+Shift+S atau aksi Tray)
         // setiap kali jendela Pengaturan kembali aktif/fokus tanpa menimpa editan form lain.
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.sync_on_window_focus(cx);
+                this.sync_on_window_focus(Some(window), cx);
             }
         })
         .detach();
@@ -104,7 +139,7 @@ impl SettingsView {
                     last_sig = cur_sig;
                     if this
                         .update(cx, |view, cx| {
-                            view.sync_on_window_focus(cx);
+                            view.sync_on_window_focus(None, cx);
                         })
                         .is_err()
                     {
@@ -122,69 +157,145 @@ impl SettingsView {
             url_input,
             log_preview,
             feedback: None,
+            modal: initial_modal,
+            modal_focus,
             confirm_uninstall: false,
         }
     }
 
-    fn sync_on_window_focus(&mut self, cx: &mut Context<Self>) {
+    fn show_modal(
+        &mut self,
+        tone: ModalTone,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg = message.into();
+        let is_err = matches!(tone, ModalTone::Error | ModalTone::Warning);
+        self.feedback = Some((is_err, msg.clone()));
+        self.modal = Some(ModalNotice {
+            tone,
+            title: title.into(),
+            message: msg,
+            confirm_preview: false,
+        });
+        if let Some(w) = window {
+            w.focus(&self.modal_focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_on_window_focus(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let prev_enabled = self.status.display_enabled;
+        let prev_err = self.status.last_error.clone();
         let latest_status = fetch_live_status();
         if latest_status.display_enabled != prev_enabled {
             self.config.display_enabled = latest_status.display_enabled;
         }
+        let new_hidden_save_err = latest_status.state == DisplayStateKind::Hidden
+            && latest_status.last_error.is_some()
+            && latest_status.last_error != prev_err;
         self.status = latest_status;
         self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-        cx.notify();
-    }
-
-    fn refresh_monitors_and_status(&mut self, cx: &mut Context<Self>) {
-        self.monitors = enumerate_monitors();
-        self.status = fetch_live_status();
-        self.config.display_enabled = self.status.display_enabled;
-        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-        self.feedback = Some((
-            false,
-            format!("{} layar terdeteksi & status diperbarui.", self.monitors.len()),
-        ));
-        cx.notify();
-    }
-
-    fn refresh_logs(&mut self, cx: &mut Context<Self>) {
-        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-        cx.notify();
-    }
-
-    fn open_logs_folder(&mut self, cx: &mut Context<Self>) {
-        let _ = app_info::ensure_app_dirs();
-        let dir = app_info::logs_dir();
-        let _ = Command::new("explorer.exe").arg(&dir).spawn();
-        self.feedback = Some((
-            false,
-            format!("Membuka folder log: {}", dir.display()),
-        ));
-        cx.notify();
-    }
-
-    fn clear_logs(&mut self, cx: &mut Context<Self>) {
-        match app_info::clear_host_logs() {
-            Ok(()) => {
-                self.log_preview = "Log dibersihkan.".to_string();
-                self.feedback = Some((false, "Log debug berhasil dibersihkan.".to_string()));
-            }
-            Err(e) => {
-                self.feedback = Some((true, format!("Gagal membersihkan log: {e}")));
+        if new_hidden_save_err {
+            if let Some(err) = self.status.last_error.clone() {
+                self.show_modal(
+                    ModalTone::Warning,
+                    "Layar Disembunyikan — Gagal Menyimpan Konfigurasi",
+                    err,
+                    window,
+                    cx,
+                );
+                return;
             }
         }
         cx.notify();
     }
 
-    fn save_and_apply(&mut self, cx: &mut Context<Self>) {
+    fn refresh_monitors_and_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.monitors = enumerate_monitors();
+        self.status = fetch_live_status();
+        self.config.display_enabled = self.status.display_enabled;
+        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+        let count = self.monitors.len();
+        self.show_modal(
+            ModalTone::Info,
+            "Scan Monitor Selesai",
+            format!("{count} layar aktif terdeteksi & status live telah diperbarui."),
+            Some(window),
+            cx,
+        );
+    }
+
+    fn refresh_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+        self.show_modal(
+            ModalTone::Info,
+            "Log Diperbarui",
+            "Menampilkan catatan log terbaru dari Host Sigita Display.",
+            Some(window),
+            cx,
+        );
+    }
+
+    fn open_logs_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = app_info::ensure_app_dirs();
+        let dir = app_info::logs_dir();
+        match Command::new("explorer.exe").arg(&dir).spawn() {
+            Ok(_) => self.show_modal(
+                ModalTone::Info,
+                "Folder Log Dibuka",
+                format!("File Explorer dibuka di:\n{}", dir.display()),
+                Some(window),
+                cx,
+            ),
+            Err(e) => self.show_modal(
+                ModalTone::Error,
+                "Gagal Membuka Folder Log",
+                format!("Tidak dapat membuka Explorer ({e}). Path: {}", dir.display()),
+                Some(window),
+                cx,
+            ),
+        }
+    }
+
+    fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match app_info::clear_host_logs() {
+            Ok(()) => {
+                self.log_preview = "Log dibersihkan.".to_string();
+                self.show_modal(
+                    ModalTone::Success,
+                    "Log Dibersihkan",
+                    "Catatan log debug berhasil dikosongkan.",
+                    Some(window),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.show_modal(
+                    ModalTone::Error,
+                    "Gagal Membersihkan Log",
+                    format!("Tidak dapat mengosongkan file log: {e}"),
+                    Some(window),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_url = self.url_input.read(cx).value().to_string();
         let normalized_url = match normalize_and_validate_url(&raw_url) {
             Ok(u) => u,
             Err(e) => {
-                self.feedback = Some((true, e.to_string()));
-                cx.notify();
+                self.show_modal(
+                    ModalTone::Error,
+                    "URL Website Tidak Valid",
+                    e.to_string(),
+                    Some(window),
+                    cx,
+                );
                 return;
             }
         };
@@ -192,17 +303,24 @@ impl SettingsView {
         self.config.queue_url = normalized_url;
 
         if let Err(e) = self.config.save() {
-            self.feedback = Some((true, format!("Gagal menyimpan konfigurasi: {e}")));
-            cx.notify();
+            self.show_modal(
+                ModalTone::Error,
+                "Gagal Menyimpan Konfigurasi",
+                format!("Tidak dapat menulis config.json: {e}"),
+                Some(window),
+                cx,
+            );
             return;
         }
 
         if let Err(e) = autostart::set_autostart(self.config.auto_start) {
-            self.feedback = Some((
-                true,
-                format!("Config tersimpan, tetapi auto-start HKCU gagal: {e}"),
-            ));
-            cx.notify();
+            self.show_modal(
+                ModalTone::Warning,
+                "Peringatan Auto-Start Windows",
+                format!("Konfigurasi tersimpan, tetapi sinkronisasi HKCU Auto-Start gagal: {e}"),
+                Some(window),
+                cx,
+            );
             return;
         }
 
@@ -210,99 +328,189 @@ impl SettingsView {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.feedback = Some((
-                    false,
-                    "Pengaturan berhasil disimpan dan diterapkan ke layar antrian.".to_string(),
-                ));
+                self.show_modal(
+                    ModalTone::Success,
+                    "Pengaturan Tersimpan & Diterapkan",
+                    format!(
+                        "Konfigurasi berhasil disimpan dan diterapkan ke layar antrian.\nStatus saat ini: {}",
+                        self.status.status_text
+                    ),
+                    Some(window),
+                    cx,
+                );
             }
             Err(_) => {
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.feedback = Some((
-                    false,
-                    "Pengaturan tersimpan. Jalankan Sigita Display untuk menampilkan antrian."
-                        .to_string(),
-                ));
+                self.show_modal(
+                    ModalTone::Warning,
+                    "Pengaturan Tersimpan",
+                    "Pengaturan tersimpan di disk. Jalankan Sigita Display Host di System Tray untuk menampilkan layar antrian.",
+                    Some(window),
+                    cx,
+                );
             }
         }
-        cx.notify();
     }
 
-    fn trigger_identify(&mut self, cx: &mut Context<Self>) {
+    fn trigger_identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if instance::send_command(&IpcCommand::IdentifyMonitors).is_err() {
             crate::overlay::show_identify_overlays();
         }
-        self.feedback = Some((
-            false,
-            "Menampilkan nomor layar & info GPU di setiap monitor selama 4 detik...".to_string(),
-        ));
-        cx.notify();
+        self.show_modal(
+            ModalTone::Info,
+            "Identifikasi Layar Aktif",
+            "Nomor layar, resolusi, dan info adapter GPU ditampilkan di setiap monitor selama 4 detik.",
+            Some(window),
+            cx,
+        );
     }
 
-    fn trigger_reload(&mut self, cx: &mut Context<Self>) {
+    fn trigger_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match instance::send_command(&IpcCommand::ReloadDisplay) {
             Ok(_) => {
                 self.status = fetch_live_status();
-                self.feedback = Some((false, "Halaman antrian dimuat ulang.".to_string()));
+                self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+                self.show_modal(
+                    ModalTone::Success,
+                    "Halaman Antrian Dimuat Ulang",
+                    "Perintah reload berhasil dikirim ke layar antrian.",
+                    Some(window),
+                    cx,
+                );
             }
             Err(e) => {
-                self.feedback = Some((true, format!("Host belum aktif: {e}")));
+                self.show_modal(
+                    ModalTone::Error,
+                    "Host Tidak Aktif",
+                    format!("Tidak dapat memuat ulang halaman karena Host belum berjalan: {e}"),
+                    Some(window),
+                    cx,
+                );
             }
         }
-        cx.notify();
     }
 
-    fn toggle_preview_primary(&mut self, cx: &mut Context<Self>) {
+    fn toggle_preview_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.status.preview_on_primary;
         if next {
-            // Selalu simpan seluruh perubahan pengaturan saat ini (URL, Always on Top, dll.)
-            // dan kirim ApplyConfig dulu sebelum Preview diaktifkan, walau user belum klik Simpan!
+            // Validasi & simpan seluruh pengaturan dulu, lalu tampilkan modal instruksi keluar
+            // SEBELUM fullscreen Preview menutupi jendela Pengaturan (tidak tertimbun & tidak basi!).
             let raw_url = self.url_input.read(cx).value().to_string();
             let normalized_url = match normalize_and_validate_url(&raw_url) {
                 Ok(u) => u,
                 Err(e) => {
-                    self.feedback = Some((
-                        true,
+                    self.show_modal(
+                        ModalTone::Error,
+                        "URL Belum Valid untuk Preview",
                         format!("Isi URL website antrian yang valid terlebih dahulu sebelum Preview ({e})."),
-                    ));
-                    cx.notify();
+                        Some(window),
+                        cx,
+                    );
                     return;
                 }
             };
 
             self.config.queue_url = normalized_url;
             if let Err(e) = self.config.save() {
-                self.feedback = Some((true, format!("Gagal menyimpan pengaturan untuk preview: {e}")));
-                cx.notify();
+                self.show_modal(
+                    ModalTone::Error,
+                    "Gagal Menyimpan Pengaturan",
+                    format!("Tidak dapat menyimpan pengaturan sebelum Preview: {e}"),
+                    Some(window),
+                    cx,
+                );
                 return;
             }
             let _ = autostart::set_autostart(self.config.auto_start);
             let _ = instance::send_command(&IpcCommand::ApplyConfig);
+            self.status = fetch_live_status();
+            self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+
+            let (tone, title, msg) = if let Some(hk) = self.status.emergency_hotkey.clone() {
+                (
+                    ModalTone::Info,
+                    "Siap Tampilkan Preview di Layar Utama".to_string(),
+                    format!(
+                        "Pengaturan telah disimpan (Always on Top: {}).\nSetelah klik 'Tampilkan Preview', website antrian tampil penuh di Layar Utama.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview.",
+                        if self.config.always_on_top { "ON" } else { "OFF" }
+                    ),
+                )
+            } else {
+                let extra = if self.config.always_on_top {
+                    " Always on Top dinonaktifkan otomatis selama Preview agar layar tidak terkunci."
+                } else {
+                    ""
+                };
+                (
+                    ModalTone::Warning,
+                    "Peringatan: Pintasan Global Tidak Terdaftar".to_string(),
+                    format!(
+                        "Pengaturan telah disimpan, tetapi pintasan darurat global tidak tersedia di sesi Windows ini.{extra}\nGunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup Preview."
+                    ),
+                )
+            };
+
+            self.feedback = Some((tone == ModalTone::Warning, msg.clone()));
+            self.modal = Some(ModalNotice {
+                tone,
+                title,
+                message: msg,
+                confirm_preview: true,
+            });
+            window.focus(&self.modal_focus, cx);
+            cx.notify();
+            return;
         }
 
-        match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: next }) {
+        match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: false }) {
+            Ok(_) => {
+                self.status = fetch_live_status();
+                self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
+                self.show_modal(
+                    ModalTone::Info,
+                    "Preview Layar Utama Dimatikan",
+                    "Mode Preview di Layar Utama telah dimatikan.",
+                    Some(window),
+                    cx,
+                );
+            }
+            Err(e) => {
+                self.show_modal(
+                    ModalTone::Error,
+                    "Gagal Mengubah Mode Preview",
+                    format!("Tidak dapat mengirim perintah Preview ke Host: {e}"),
+                    Some(window),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn confirm_launch_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: true }) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 self.feedback = Some((
                     false,
-                    if next {
-                        format!(
-                            "Mode Preview di Layar Utama AKTIF (Always on Top: {}). Tekan Ctrl+Alt+Shift+S atau klik Tray untuk menutup.",
-                            if self.config.always_on_top { "ON" } else { "OFF" }
-                        )
-                    } else {
-                        "Mode Preview di Layar Utama dimatikan.".to_string()
-                    },
+                    "Mode Preview di Layar Utama AKTIF.".to_string(),
                 ));
+                cx.notify();
             }
             Err(e) => {
-                self.feedback = Some((true, format!("Gagal mengubah preview: {e}")));
+                self.show_modal(
+                    ModalTone::Error,
+                    "Gagal Mengaktifkan Preview",
+                    format!("Tidak dapat mengirim perintah Preview ke Host: {e}"),
+                    Some(window),
+                    cx,
+                );
             }
         }
-        cx.notify();
     }
 
-    fn trigger_check_update(&mut self, cx: &mut Context<Self>) {
+    fn trigger_check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
             .ok()
             .map(std::path::PathBuf::from)
@@ -311,27 +519,37 @@ impl SettingsView {
         match target_exe {
             Some(exe) => match Command::new(exe).arg("--check-update").spawn() {
                 Ok(_) => {
-                    self.feedback = Some((
-                        false,
-                        "Mengecek rilis terbaru di GitHub secara manual...".to_string(),
-                    ));
+                    self.show_modal(
+                        ModalTone::Info,
+                        "Cek Update Manual Dimulai",
+                        "Aplikasi sedang mengecek rilis terbaru di GitHub secara manual. Dialog hasil akan muncul terpisah tanpa mengganggu layar antrian.",
+                        Some(window),
+                        cx,
+                    );
                 }
                 Err(e) => {
-                    self.feedback = Some((true, format!("Gagal membuka updater: {e}")));
+                    self.show_modal(
+                        ModalTone::Error,
+                        "Gagal Membuka Updater",
+                        format!("Tidak dapat menjalankan proses updater manual: {e}"),
+                        Some(window),
+                        cx,
+                    );
                 }
             },
             None => {
-                self.feedback = Some((
-                    true,
-                    "Fitur Cek Update tersedia saat dijalankan dari sigita-display.exe Universal."
-                        .to_string(),
-                ));
+                self.show_modal(
+                    ModalTone::Warning,
+                    "Updater Memerlukan Launcher Universal",
+                    "Fitur Cek Update Manual tersedia saat aplikasi dijalankan dari file tunggal sigita-display.exe Universal.",
+                    Some(window),
+                    cx,
+                );
             }
         }
-        cx.notify();
     }
 
-    fn launch_confirmed_uninstall(&mut self, cx: &mut Context<Self>) {
+    fn launch_confirmed_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
             .ok()
             .map(std::path::PathBuf::from)
@@ -344,15 +562,25 @@ impl SettingsView {
                     .args(["--uninstall", "--confirmed"])
                     .spawn()
                 {
-                    self.feedback = Some((true, format!("Gagal memulai uninstall: {e}")));
-                    cx.notify();
+                    self.show_modal(
+                        ModalTone::Error,
+                        "Gagal Memulai Uninstall",
+                        format!("Tidak dapat menjalankan proses uninstall: {e}"),
+                        Some(window),
+                        cx,
+                    );
                     return;
                 }
                 cx.quit();
             }
             None => {
-                self.feedback = Some((true, "Gagal menemukan file executable.".to_string()));
-                cx.notify();
+                self.show_modal(
+                    ModalTone::Error,
+                    "Executable Tidak Ditemukan",
+                    "Gagal menemukan lokasi file sigita-display.exe untuk uninstall.",
+                    Some(window),
+                    cx,
+                );
             }
         }
     }
@@ -404,6 +632,7 @@ impl Render for SettingsView {
 
         div()
             .id("settings-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -465,24 +694,24 @@ impl Render for SettingsView {
                                 Button::new("btn-check-update-top")
                                     .small()
                                     .label("Cek Update")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_check_update(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_check_update(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("btn-reload-top")
                                     .small()
                                     .label("Reload")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.trigger_reload(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_reload(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("btn-refresh-top")
                                     .small()
                                     .label("Refresh")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_monitors_and_status(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_monitors_and_status(window, cx);
                                     })),
                             ),
                     ),
@@ -659,16 +888,16 @@ impl Render for SettingsView {
                                                 Button::new("btn-identify")
                                                     .small()
                                                     .label("Identifikasi Layar")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.trigger_identify(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.trigger_identify(window, cx);
                                                     })),
                                             )
                                             .child(
                                                 Button::new("btn-rescan-mon")
                                                     .small()
                                                     .label("Scan Ulang")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_monitors_and_status(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.refresh_monitors_and_status(window, cx);
                                                     })),
                                             ),
                                     ),
@@ -863,7 +1092,7 @@ impl Render for SettingsView {
                                                 div()
                                                     .text_xs()
                                                     .text_color(muted)
-                                                    .child("Jika second screen dicabut/mati, antrian tidak akan lompat ke layar utama kecuali tombol ini diaktifkan."),
+                                                    .child("Menyimpan pengaturan saat ini lalu menampilkan preview di layar utama (khusus testing). Jika second screen dicabut, antrian tidak akan lompat otomatis."),
                                             ),
                                     )
                                     .child(
@@ -873,10 +1102,10 @@ impl Render for SettingsView {
                                             .label(if preview_on {
                                                 "Matikan Preview"
                                             } else {
-                                                "Preview di Layar Utama"
+                                                "Simpan & Preview Layar Utama"
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_preview_primary(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_preview_primary(window, cx);
                                             })),
                                     ),
                             ),
@@ -947,7 +1176,12 @@ impl Render for SettingsView {
                             .child(setting_toggle_row(
                                 "sw-ontop",
                                 "Always on Top (Selalu di Atas)",
-                                "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Tekan Ctrl+Alt+Shift+S kapan saja jika salah layar).",
+                                match self.status.emergency_hotkey.as_deref() {
+                                    Some(hk) => format!(
+                                        "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Tekan {hk} atau Alt+F4 kapan saja jika salah layar)."
+                                    ),
+                                    None => "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Dinonaktifkan otomatis saat Preview Layar Utama karena pintasan global tidak tersedia).".to_string(),
+                                },
                                 self.config.always_on_top,
                                 muted,
                                 cx.listener(|this, checked: &bool, _, cx| {
@@ -955,15 +1189,36 @@ impl Render for SettingsView {
                                     cx.notify();
                                 }),
                             ))
-                            // Banner Pintasan Darurat (jelas & mudah dipahami petugas)
-                            .child(
+                            // Banner Pintasan Darurat (menampilkan status pendaftaran hotkey sebenarnya + fallback)
+                            .child({
+                                let active_hk = self.status.emergency_hotkey.clone();
+                                let (box_bg, box_border, title_fg, badge_text, body_text) =
+                                    if let Some(hk) = active_hk {
+                                        (
+                                            rgb(0x1e293b),
+                                            rgb(0x0284c7),
+                                            rgb(0x38bdf8),
+                                            hk.clone(),
+                                            format!(
+                                                "Jika tampilan antrian salah layar atau menutupi layar utama saat Always on Top aktif, tekan {hk} (atau Alt+F4 di layar display) untuk langsung menyembunyikan display & membuka Pengaturan."
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            rgb(0x451a03),
+                                            rgb(0xf59e0b),
+                                            rgb(0xfbbf24),
+                                            "Tidak Terdaftar".to_string(),
+                                            "Peringatan: Pintasan darurat global tidak dapat didaftarkan di sesi Windows ini (mungkin bentrok/dibatasi). Always on Top dinonaktifkan otomatis selama Preview Layar Utama; gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup display.".to_string(),
+                                        )
+                                    };
                                 div()
                                     .w_full()
                                     .p_3()
                                     .rounded_md()
-                                    .bg(rgb(0x1e293b))
+                                    .bg(box_bg)
                                     .border_1()
-                                    .border_color(rgb(0x0284c7))
+                                    .border_color(box_border)
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -977,7 +1232,7 @@ impl Render for SettingsView {
                                                 div()
                                                     .text_xs()
                                                     .font_semibold()
-                                                    .text_color(rgb(0x38bdf8))
+                                                    .text_color(title_fg)
                                                     .child("Pintasan Darurat — Sembunyikan Layar & Buka Pengaturan"),
                                             )
                                             .child(
@@ -987,20 +1242,20 @@ impl Render for SettingsView {
                                                     .rounded_sm()
                                                     .bg(rgb(0x0f172a))
                                                     .border_1()
-                                                    .border_color(rgb(0x38bdf8))
+                                                    .border_color(box_border)
                                                     .text_xs()
                                                     .font_semibold()
                                                     .text_color(rgb(0xf8fafc))
-                                                    .child("Ctrl + Alt + Shift + S"),
+                                                    .child(badge_text),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(0xcbd5e1))
-                                            .child("Jika tampilan antrian salah layar atau menutupi layar utama saat Always on Top aktif, tekan Ctrl + Alt + Shift + S kapan saja. Layar antrian akan langsung disembunyikan (tidak muncul otomatis lagi) dan Pengaturan terbuka."),
-                                    ),
-                            )
+                                            .text_color(rgb(0xe2e8f0))
+                                            .child(body_text),
+                                    )
+                            })
                             // Toggle Display Enabled
                             .child(setting_toggle_row(
                                 "sw-enabled",
@@ -1082,24 +1337,24 @@ impl Render for SettingsView {
                                                 Button::new("btn-refresh-log")
                                                     .small()
                                                     .label("Refresh Log")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.refresh_logs(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.refresh_logs(window, cx);
                                                     })),
                                             )
                                             .child(
                                                 Button::new("btn-open-log-dir")
                                                     .small()
                                                     .label("Buka Folder")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_logs_folder(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_logs_folder(window, cx);
                                                     })),
                                             )
                                             .child(
                                                 Button::new("btn-clear-log")
                                                     .small()
                                                     .label("Bersihkan")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.clear_logs(cx);
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.clear_logs(window, cx);
                                                     })),
                                             ),
                                     ),
@@ -1177,8 +1432,8 @@ impl Render for SettingsView {
                                                 .small()
                                                 .danger()
                                                 .label("Ya, Hapus Permanen")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.launch_confirmed_uninstall(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.launch_confirmed_uninstall(window, cx);
                                                 })),
                                         ),
                                 ),
@@ -1222,19 +1477,147 @@ impl Render for SettingsView {
                                 Button::new("btn-save-apply")
                                     .primary()
                                     .label("Simpan & Terapkan")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_and_apply(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_and_apply(window, cx);
                                     })),
                             ),
                     ),
             )
+            // === MODAL POPUP NOTIFIKASI AKSI ===
+            .when_some(self.modal.clone(), |el, modal| {
+                let (accent_border, badge_bg, badge_fg, badge_text) = match modal.tone {
+                    ModalTone::Success => (rgb(0x10b981), rgb(0x064e3b), rgb(0x34d399), "SUKSES"),
+                    ModalTone::Warning => (rgb(0xf59e0b), rgb(0x451a03), rgb(0xfbbf24), "PERINGATAN"),
+                    ModalTone::Error => (rgb(0xef4444), rgb(0x450a0a), rgb(0xf87171), "GAGAL"),
+                    ModalTone::Info => (rgb(0x38bdf8), rgb(0x0c4a6e), rgb(0x7dd3fc), "INFO"),
+                };
+                let confirm_preview = modal.confirm_preview;
+                el.child(
+                    div()
+                        .id("modal-backdrop")
+                        .track_focus(&self.modal_focus)
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x020617cc))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .occlude()
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                            let key = ev.keystroke.key.as_str();
+                            if key == "escape" {
+                                this.modal = None;
+                                cx.notify();
+                            } else if key == "enter" {
+                                if confirm_preview {
+                                    this.confirm_launch_preview(window, cx);
+                                } else {
+                                    this.modal = None;
+                                    cx.notify();
+                                }
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.modal = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("modal-dialog-card")
+                                .w_full()
+                                .max_w(px(460.0))
+                                .p_5()
+                                .rounded_xl()
+                                .bg(rgb(0x0f172a))
+                                .border_1()
+                                .border_color(accent_border)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(badge_bg)
+                                                .text_color(badge_fg)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .child(badge_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_semibold()
+                                                .text_color(rgb(0xf8fafc))
+                                                .child(modal.title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(0xcbd5e1))
+                                        .child(modal.message),
+                                )
+                                .child(
+                                    div()
+                                        .pt_2()
+                                        .flex()
+                                        .justify_end()
+                                        .gap_2()
+                                        .when(confirm_preview, |row| {
+                                            row.child(
+                                                Button::new("btn-modal-cancel")
+                                                    .label("Batal")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.modal = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-modal-confirm-preview")
+                                                    .primary()
+                                                    .label("Tampilkan Preview")
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.confirm_launch_preview(window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!confirm_preview, |row| {
+                                            row.child(
+                                                Button::new("btn-modal-ok")
+                                                    .primary()
+                                                    .label("OK, Mengerti")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.modal = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
 fn setting_toggle_row(
     id: &'static str,
     title: &'static str,
-    desc: &'static str,
+    desc: impl Into<SharedString>,
     checked: bool,
     muted: Hsla,
     on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -1251,7 +1634,7 @@ fn setting_toggle_row(
                 .flex_col()
                 .gap_0p5()
                 .child(div().text_xs().font_semibold().child(title))
-                .child(div().text_xs().text_color(muted).child(desc)),
+                .child(div().text_xs().text_color(muted).child(desc.into())),
         )
         .child(Switch::new(id).checked(checked).on_click(on_click))
 }

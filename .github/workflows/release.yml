@@ -113,6 +113,85 @@ jobs:
           Pop-Location
           if ($rc -ne 0) { exit $rc }
 
+      - name: Verify Static CRT & Windows 7 SP1 PE Imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Assert-StaticCrtWin7Safe([string]$ExePath) {
+            $b = [System.IO.File]::ReadAllBytes((Resolve-Path $ExePath).Path)
+            if ($b.Length -lt 0x40 -or $b[0] -ne 0x4D -or $b[1] -ne 0x5A) {
+              throw "Invalid PE header (missing MZ): $ExePath"
+            }
+            $peOff = [BitConverter]::ToInt32($b, 0x3C)
+            if ($peOff -lt 0 -or ($peOff + 24) -gt $b.Length -or $b[$peOff] -ne 0x50 -or $b[$peOff + 1] -ne 0x45 -or $b[$peOff + 2] -ne 0 -or $b[$peOff + 3] -ne 0) {
+              throw "Invalid PE signature (missing PE\0\0): $ExePath"
+            }
+            $numSec = [BitConverter]::ToUInt16($b, $peOff + 6)
+            $optSize = [BitConverter]::ToUInt16($b, $peOff + 20)
+            $optOff = $peOff + 24
+            $magic = [BitConverter]::ToUInt16($b, $optOff)
+            $ddOff = if ($magic -eq 0x20B) { $optOff + 112 } elseif ($magic -eq 0x10B) { $optOff + 96 } else { throw "Unknown PE magic: $magic" }
+            $impRva = [BitConverter]::ToUInt32($b, $ddOff + 8)
+            $delayRva = [BitConverter]::ToUInt32($b, $ddOff + 104)
+            $secOff = $optOff + $optSize
+            $sections = @()
+            for ($i = 0; $i -lt $numSec; $i++) {
+              $s = $secOff + ($i * 40)
+              $sections += [PSCustomObject]@{
+                VA      = [BitConverter]::ToUInt32($b, $s + 12)
+                RawSize = [BitConverter]::ToUInt32($b, $s + 16)
+                RawPtr  = [BitConverter]::ToUInt32($b, $s + 20)
+              }
+            }
+            function RvaToOff([uint32]$rva) {
+              foreach ($sec in $sections) {
+                if ($sec.RawSize -gt 0 -and $rva -ge $sec.VA -and $rva -lt ($sec.VA + $sec.RawSize)) {
+                  $off = [int]($sec.RawPtr + ($rva - $sec.VA))
+                  if ($off -ge 0 -and $off -lt $b.Length) { return $off }
+                }
+              }
+              return -1
+            }
+            function Read-DllName([uint32]$nameRva) {
+              $nameOff = RvaToOff $nameRva
+              if ($nameOff -lt 0) { return $null }
+              $end = $nameOff
+              while ($end -lt $b.Length -and $b[$end] -ne 0) { $end++ }
+              return [System.Text.Encoding]::ASCII.GetString($b, $nameOff, $end - $nameOff)
+            }
+            $imports = @()
+            if ($impRva -ne 0) {
+              $descOff = RvaToOff $impRva
+              while ($descOff -ge 0 -and ($descOff + 20) -le $b.Length) {
+                $nameRva = [BitConverter]::ToUInt32($b, $descOff + 12)
+                if ($nameRva -eq 0) { break }
+                $dll = Read-DllName $nameRva
+                if ($dll) { $imports += $dll }
+                $descOff += 20
+              }
+            }
+            if ($delayRva -ne 0) {
+              $descOff = RvaToOff $delayRva
+              while ($descOff -ge 0 -and ($descOff + 32) -le $b.Length) {
+                $nameRva = [BitConverter]::ToUInt32($b, $descOff + 4)
+                if ($nameRva -eq 0) { break }
+                $dll = Read-DllName $nameRva
+                if ($dll) { $imports += "$dll (delay)" }
+                $descOff += 32
+              }
+            }
+            if ($imports.Count -eq 0) {
+              throw "PE import table parsed empty (fail-closed) for $ExePath!"
+            }
+            Write-Host "PE Imports ($ExePath): $($imports -join ', ')"
+            $forbidden = $imports | Where-Object { $_ -match '^(?i)(vcruntime|api-ms-win-crt-|ucrtbase|msvcp|shcore|d3d11|winhttp)' }
+            if ($forbidden) {
+              throw "Static CRT / Win7 check FAILED for $ExePath! Forbidden imports: $($forbidden -join ', ')"
+            }
+          }
+          Assert-StaticCrtWin7Safe "legacy/target/release/sigita-display-legacy.exe"
+          Assert-StaticCrtWin7Safe "launcher/target/release/sigita-display.exe"
+
       - name: Package dist/sigita-display.exe + SHA-256 checksum
         shell: pwsh
         run: |

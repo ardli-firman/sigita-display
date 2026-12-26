@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::display::{
     apply_prevent_sleep, describe_web_error, DisplayWindow, WM_DISPLAY_NAV_RESULT,
-    WM_DISPLAY_PROCESS_FAILED,
+    WM_DISPLAY_PROCESS_FAILED, WM_DISPLAY_USER_CLOSE,
 };
 use crate::instance::{self, IpcCommand, IpcResponse};
 use crate::monitor::{enumerate_monitors, resolve_target_monitor, topology_signature, MonitorInfo};
@@ -41,6 +41,8 @@ use crate::tray::{
 const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
 pub const SETTINGS_WINDOW_TITLE: &str = "Pengaturan — Sigita Display";
 pub const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
+pub const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+F12";
+const VK_F12: u32 = 0x7B;
 
 const WM_APP_IPC_WAKE: u32 = 0x8000 + 30;
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
@@ -57,6 +59,20 @@ const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
 pub fn apply_emergency_hide_config(config: &mut AppConfig, preview_on_primary: &mut bool) {
     *preview_on_primary = false;
     config.display_enabled = false;
+}
+
+/// Membatasi `Always on Top` saat Preview di Layar Utama apabila pintasan darurat global
+/// gagal didaftarkan di OS, sehingga petugas tidak pernah terjebak di balik preview fullscreen.
+pub fn effective_always_on_top(
+    requested: bool,
+    preview_on_primary: bool,
+    has_emergency_hotkey: bool,
+) -> bool {
+    if preview_on_primary && !has_emergency_hotkey {
+        false
+    } else {
+        requested
+    }
 }
 
 /// Memastikan callback `NavigationCompleted` masih valid dan belum kadaluarsa
@@ -98,6 +114,7 @@ struct HostState {
     navigation_pending: bool,
     shutting_down: bool,
     ready_ack_sent: bool,
+    emergency_hotkey: Option<String>,
     webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
@@ -193,7 +210,12 @@ impl HostState {
         };
 
         let was_visible = self.display.is_visible();
-        self.display.show_on_monitor(&monitor, self.config.always_on_top);
+        let eff_topmost = effective_always_on_top(
+            self.config.always_on_top,
+            self.preview_on_primary,
+            self.emergency_hotkey.is_some(),
+        );
+        self.display.show_on_monitor(&monitor, eff_topmost);
         apply_prevent_sleep(self.config.prevent_sleep);
 
         let url_changed = self.display.current_url() != valid_url;
@@ -266,6 +288,10 @@ impl HostState {
         self.status.active_monitor_label = active_monitor_label;
         self.status.active_adapter_name = active_adapter_name;
         self.status.last_error = last_error;
+        self.status.preview_on_primary = self.preview_on_primary;
+        self.status.display_enabled = self.config.display_enabled;
+        self.status.monitor_count = self.monitors.len();
+        self.status.emergency_hotkey = self.emergency_hotkey.clone();
         self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
         self.status.save_snapshot();
         self.tray.update_status(state, &status_text);
@@ -392,8 +418,12 @@ impl HostState {
 
             let target_mon = current_target.unwrap();
             if topology_changed {
-                self.display
-                    .show_on_monitor(&target_mon, self.config.always_on_top);
+                let eff_topmost = effective_always_on_top(
+                    self.config.always_on_top,
+                    self.preview_on_primary,
+                    self.emergency_hotkey.is_some(),
+                );
+                self.display.show_on_monitor(&target_mon, eff_topmost);
             }
             self.navigation_pending = false;
 
@@ -551,28 +581,71 @@ impl HostState {
         self.sync_display_and_status(true);
     }
 
-    /// Pintasan darurat global (`Ctrl+Alt+Shift+S`):
-    /// langsung mematikan & menyembunyikan layar antrian (termasuk saat Always on Top aktif / salah monitor),
-    /// menyimpan status nonaktif agar tidak muncul lagi otomatis, lalu membuka jendela Pengaturan.
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+F12`):
+    /// 1. Sembunyikan display terlebih dahulu agar layar petugas langsung bebas seketika,
+    /// 2. Simpan `display_enabled = false` ke disk dan laporkan jika penyimpanan gagal,
+    /// 3. Buka jendela Pengaturan ke depan layar.
     fn trigger_emergency_hide(&mut self) {
+        let hk_label = self
+            .emergency_hotkey
+            .clone()
+            .unwrap_or_else(|| "Pintasan Darurat".to_string());
         tracing::warn!(
-            "Pintasan darurat ({EMERGENCY_HOTKEY_LABEL}) ditekan! Menyembunyikan layar antrian & membuka Pengaturan..."
+            "Pintasan darurat ({hk_label}) ditekan! Menyembunyikan layar antrian & membuka Pengaturan..."
         );
+
+        // 1. Sembunyikan layar dulu sebelum disk I/O
         apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
-        let _ = self.config.save();
         self.sync_display_and_status(false);
-        self.set_status(
-            DisplayStateKind::Hidden,
-            format!("Display disembunyikan (Pintasan Darurat {EMERGENCY_HOTKEY_LABEL})"),
-            None,
-            None,
-            None,
-        );
-        self.tray.show_balloon(
-            "Layar Antrian Disembunyikan",
-            "Pintasan darurat Ctrl+Alt+Shift+S aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat.",
-        );
+
+        // 2. Simpan konfigurasi & tangani kegagalan penyimpanan secara eksplisit
+        let save_err = self.config.save().err().map(|e| format!("{e:#}"));
+        if let Some(ref err) = save_err {
+            tracing::error!(
+                "Emergency hide berhasil menyembunyikan layar, tetapi gagal menyimpan config.json: {err}"
+            );
+            self.set_status(
+                DisplayStateKind::Hidden,
+                format!("Display disembunyikan ({hk_label}), gagal menyimpan config!"),
+                None,
+                None,
+                Some(format!(
+                    "Gagal menyimpan config.json ({err}). Display dapat muncul kembali setelah restart."
+                )),
+            );
+            self.tray.show_balloon(
+                "Layar Disembunyikan (Gagal Simpan Config)",
+                "Layar antrian sudah disembunyikan, namun config.json gagal disimpan. Periksa izin folder %APPDATA%.",
+            );
+        } else {
+            self.set_status(
+                DisplayStateKind::Hidden,
+                format!("Display disembunyikan (Pintasan Darurat {hk_label})"),
+                None,
+                None,
+                None,
+            );
+            self.tray.show_balloon(
+                "Layar Antrian Disembunyikan",
+                &format!(
+                    "Pintasan darurat {hk_label} aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat."
+                ),
+            );
+        }
+
+        // 3. Buka / angkat jendela Pengaturan
         self.open_settings_window();
+    }
+
+    fn handle_display_user_close(&mut self) {
+        if self.preview_on_primary {
+            tracing::info!("User menutup layar Preview via Alt+F4; menonaktifkan Preview Layar Utama.");
+            self.preview_on_primary = false;
+            self.sync_display_and_status(false);
+            self.open_settings_window();
+        } else {
+            self.trigger_emergency_hide();
+        }
     }
 
     fn handle_tray_menu_cmd(&mut self, cmd: u32) {
@@ -663,6 +736,13 @@ impl HostState {
                     );
                     self.preview_on_primary = enabled;
                     self.sync_display_and_status(false);
+                    if enabled {
+                        let exit_hint = match self.emergency_hotkey.as_deref() {
+                            Some(hk) => format!("Tekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview."),
+                            None => "Pintasan global tidak tersedia (Always on Top dinonaktifkan). Gunakan Alt+F4, Alt+Tab, atau Tray untuk menutup.".to_string(),
+                        };
+                        self.tray.show_balloon("Preview Layar Utama Aktif", &exit_hint);
+                    }
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
                 IpcCommand::IdentifyMonitors => {
@@ -776,6 +856,45 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
     let need_startup_delay = is_autostart && config.startup_delay_secs > 0;
     let should_open_settings = !is_autostart || !config.has_valid_url();
 
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+F12 bila gagal
+    let registered_hotkey = unsafe {
+        match RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_EMERGENCY_HIDE,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'S' as u32,
+        ) {
+            Ok(()) => {
+                tracing::info!("Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif.");
+                Some(EMERGENCY_HOTKEY_LABEL.to_string())
+            }
+            Err(e1) => {
+                tracing::warn!(
+                    "Pintasan darurat {EMERGENCY_HOTKEY_LABEL} gagal didaftarkan ({e1}); mencoba fallback {EMERGENCY_HOTKEY_FALLBACK_LABEL}..."
+                );
+                match RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_EMERGENCY_HIDE,
+                    MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_F12,
+                ) {
+                    Ok(()) => {
+                        tracing::info!(
+                            "Pintasan darurat fallback {EMERGENCY_HOTKEY_FALLBACK_LABEL} aktif."
+                        );
+                        Some(EMERGENCY_HOTKEY_FALLBACK_LABEL.to_string())
+                    }
+                    Err(e2) => {
+                        tracing::warn!(
+                            "Semua pintasan darurat global gagal didaftarkan ({e2}). Always on Top dibatasi saat Preview Layar Utama; gunakan Alt+F4 / Tray."
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    };
+
     let mut state = HostState {
         hwnd,
         taskbar_created_msg,
@@ -789,6 +908,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         navigation_pending: false,
         shutting_down: false,
         ready_ack_sent: false,
+        emergency_hotkey: registered_hotkey,
         webview_recovery_attempts: 0,
         tray,
         display,
@@ -806,22 +926,6 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         );
         unsafe {
             let _ = SetTimer(Some(hwnd), TIMER_STARTUP_DELAY, delay_ms, None);
-        }
-    }
-
-    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S (bekerja walau display Always on Top salah monitor)
-    unsafe {
-        if let Err(e) = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_EMERGENCY_HIDE,
-            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            b'S' as u32,
-        ) {
-            tracing::warn!(
-                "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} tidak dapat didaftarkan (mungkin dipakai aplikasi lain): {e}"
-            );
-        } else {
-            tracing::info!("Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif.");
         }
     }
 
@@ -883,16 +987,20 @@ unsafe extern "system" fn host_wnd_proc(
                         format!("Status: {}", s.status.status_text),
                         s.config.display_enabled,
                         s.preview_on_primary,
+                        s.emergency_hotkey.clone(),
                     )
                 })
             });
 
-            if let Some((status_line, display_enabled, preview_on_primary)) = snapshot {
+            if let Some((status_line, display_enabled, preview_on_primary, emergency_hotkey)) =
+                snapshot
+            {
                 if let Some(cmd) = show_context_menu_for_hwnd(
                     hwnd,
                     &status_line,
                     display_enabled,
                     preview_on_primary,
+                    emergency_hotkey.as_deref(),
                 ) {
                     HOST_STATE.with(|slot| {
                         if let Ok(mut borrow) = slot.try_borrow_mut() {
@@ -941,6 +1049,10 @@ unsafe extern "system" fn host_wnd_proc(
                 state.handle_process_failed();
                 LRESULT(0)
             }
+            WM_DISPLAY_USER_CLOSE => {
+                state.handle_display_user_close();
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_EMERGENCY_HIDE {
                     state.trigger_emergency_hide();
@@ -973,7 +1085,13 @@ unsafe extern "system" fn host_wnd_proc(
                                 latest.len()
                             );
                             state.sync_display_and_status(false);
-                        } else if state.display.is_visible() && state.config.always_on_top {
+                        } else if state.display.is_visible()
+                            && effective_always_on_top(
+                                state.config.always_on_top,
+                                state.preview_on_primary,
+                                state.emergency_hotkey.is_some(),
+                            )
+                        {
                             // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus;
                             // saat Preview atau overlay Identifikasi aktif, hanya pulihkan jika WS_EX_TOPMOST sempat hilang.
                             let force_zorder =
@@ -1073,5 +1191,16 @@ mod tests {
         assert!(!preview);
         // Preferensi always_on_top user tetap terjaga agar tidak hilang saat diaktifkan lagi nanti
         assert!(cfg.always_on_top);
+    }
+
+    #[test]
+    fn preview_disables_always_on_top_when_emergency_hotkey_unavailable() {
+        // Hotkey gagal daftar + Preview di Layar Utama -> Always on Top wajib dibatasi (false)
+        assert!(!effective_always_on_top(true, true, false));
+        // Hotkey aktif + Preview -> Always on Top diizinkan
+        assert!(effective_always_on_top(true, true, true));
+        // Layar kedua normal (bukan preview) -> tetap ikuti pilihan user
+        assert!(effective_always_on_top(true, false, false));
+        assert!(!effective_always_on_top(false, false, true));
     }
 }

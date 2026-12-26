@@ -24,23 +24,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 ## 2. Rebuild Universal Single-EXE (`dist/sigita-display.exe`)
 
-Build in exact dependency order (Modern + Legacy first, because `launcher/build.rs` embeds both release binaries):
+**CRITICAL:** NEVER build `legacy/` or `launcher/` release binaries using `--manifest-path` from the repo root! Cargo resolves `.cargo/config.toml` from CWD, so `--manifest-path` silently skips `+crt-static` and produces Windows 7–incompatible binaries that import `VCRUNTIME140.dll` / `api-ms-win-crt-*`.
+
+Always build via `build-all.ps1` (which uses `Push-Location` for `legacy/` and `launcher/` AND automatically verifies PE imports have zero `VCRUNTIME140` / `api-ms-win-crt-*` / `d3d11` / `winhttp` / `shcore`):
 
 ```powershell
-cargo build --release
+powershell -ExecutionPolicy Bypass -File .\build-all.ps1
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo +1.77.2 build --release --manifest-path legacy/Cargo.toml
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-cargo +1.77.2 build --release --manifest-path launcher/Cargo.toml
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-New-Item -ItemType Directory -Force -Path dist | Out-Null
-Copy-Item -Force "launcher\target\release\sigita-display.exe" "dist\sigita-display.exe"
-Get-FileHash "dist\sigita-display.exe" -Algorithm SHA256 | Format-List
 ```
 
-Notes:
-- If running `.\build-all.ps1`, invoke via `powershell -ExecutionPolicy Bypass -File .\build-all.ps1`.
-- Skip rebuilding Legacy only if nothing inside `legacy/` changed and `legacy\target\release\sigita-display-legacy.exe` already exists.
+If building manually, always `Push-Location` into each crate directory before running `cargo +1.77.2 build --release`.
 
 ## 3. Isolated Live Windows Smoke Test
 

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
@@ -41,6 +42,9 @@ const DISPLAY_WND_CLASS: &str = "SigitaDisplayWebViewWindow";
 /// Custom message sent from display callbacks back to the Host window.
 pub const WM_DISPLAY_NAV_RESULT: u32 = 0x8000 + 21;
 pub const WM_DISPLAY_PROCESS_FAILED: u32 = 0x8000 + 22;
+pub const WM_DISPLAY_USER_CLOSE: u32 = 0x8000 + 23;
+
+static DISPLAY_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -199,6 +203,8 @@ impl DisplayWindow {
             )
         }
         .context("Gagal membuat Win32 display window")?;
+
+        DISPLAY_HOST_HWND.store(host_hwnd.0 as isize, Ordering::SeqCst);
 
         let mut dw = Self {
             hwnd,
@@ -748,6 +754,7 @@ impl DisplayWindow {
     pub fn shutdown(&mut self) {
         apply_prevent_sleep(false);
         self.hide();
+        DISPLAY_HOST_HWND.store(0, Ordering::SeqCst);
         if let Some(ctrl) = self.controller.take() {
             unsafe {
                 let _ = ctrl.Close();
@@ -807,8 +814,18 @@ unsafe extern "system" fn display_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // Jangan tutup proses Host jika user menekan Alt+F4 pada window display
+            // Jangan tutup proses Host jika user menekan Alt+F4 pada window display;
+            // sembunyikan segera dan beri tahu Host agar status Preview/Display disinkronkan.
             let _ = ShowWindow(hwnd, SW_HIDE);
+            let raw_host = DISPLAY_HOST_HWND.load(Ordering::SeqCst);
+            if raw_host != 0 {
+                let _ = PostMessageW(
+                    Some(HWND(raw_host as *mut std::ffi::c_void)),
+                    WM_DISPLAY_USER_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

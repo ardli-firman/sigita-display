@@ -15,6 +15,7 @@ description: Guardrails arsitektur, kompatibilitas Windows 7/10/11, dan invarian
 
 ## 3. Kompatibilitas Windows 7 SP1 & Dual Toolchain
 - `legacy/` dan `launcher/` **wajib** tetap bisa dikompilasi dengan Rust `1.77.2` (`cargo +1.77.2`) dan `+crt-static` (nol dependensi `VCRUNTIME140.dll` / `api-ms-win-crt-*`).
+- **DILARANG** mem-build release `legacy/` atau `launcher/` menggunakan `--manifest-path` dari root repo (Cargo membaca `.cargo/config.toml` dari CWD, sehingga `+crt-static` di `legacy/.cargo/config.toml` & `launcher/.cargo/config.toml` akan terabaikan!). Wajib masuk direktori (`Push-Location legacy` / `Push-Location launcher`) atau pakai `build-all.ps1` yang otomatis memverifikasi PE imports.
 - Jangan menambah crate yang menarik dependensi `edition2024` (seperti `embed-resource 2.4` → `hashbrown 0.17.2`) ke `legacy/` atau `launcher/`. Kompilasi `.rc` langsung memakai Windows SDK `rc.exe`.
 - DLL yang tidak dijamin ada di Windows 7 fresh (`winhttp.dll`, `d3d11.dll`, `shcore.dll`) wajib di-load secara dinamis via `LoadLibraryW`, bukan static import.
 

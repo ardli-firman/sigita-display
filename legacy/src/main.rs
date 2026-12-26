@@ -54,10 +54,26 @@ const TIMER_READY_ACK: usize = 5;
 
 const HOTKEY_EMERGENCY_HIDE: i32 = 1;
 const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
+const EMERGENCY_HOTKEY_FALLBACK_LABEL: &str = "Ctrl+Alt+Shift+F12";
+const VK_F12: u32 = 0x7B;
 
 fn apply_emergency_hide_config(config: &mut AppConfig, preview_on_primary: &mut bool) {
     *preview_on_primary = false;
     config.display_enabled = false;
+}
+
+/// Membatasi `Always on Top` saat Preview di Layar Utama apabila pintasan darurat global
+/// gagal didaftarkan di OS, sehingga petugas tidak pernah terjebak di balik preview fullscreen.
+fn effective_always_on_top(
+    requested: bool,
+    preview_on_primary: bool,
+    has_emergency_hotkey: bool,
+) -> bool {
+    if preview_on_primary && !has_emergency_hotkey {
+        false
+    } else {
+        requested
+    }
 }
 
 thread_local! {
@@ -76,6 +92,7 @@ struct LegacyHost {
     startup_ready: bool,
     shutting_down: bool,
     ready_ack_sent: bool,
+    emergency_hotkey: Option<String>,
     tray: TrayController,
     browser: BrowserDisplay,
     backdrop: StatusBackdrop,
@@ -216,12 +233,18 @@ impl LegacyHost {
             return;
         };
 
+        let eff_topmost = effective_always_on_top(
+            self.config.always_on_top,
+            self.preview_on_primary,
+            self.emergency_hotkey.is_some(),
+        );
+
         let Some(browser_exe) = detect_browser(self.config.browser_path.as_deref()) else {
             self.health.set_target(None, self.config.retry_interval_secs, false);
             self.browser.stop();
             self.backdrop.show(
                 &monitor,
-                self.config.always_on_top,
+                eff_topmost,
                 "Browser Chrome / Edge Tidak Ditemukan",
                 &valid_url,
                 "Pasang Google Chrome / Microsoft Edge atau atur path browser di Pengaturan.",
@@ -246,7 +269,7 @@ impl LegacyHost {
                 if !self.browser.is_running() {
                     self.backdrop.show(
                         &monitor,
-                        self.config.always_on_top,
+                        eff_topmost,
                         "Menghubungkan ke Server Antrian...",
                         &valid_url,
                         "Memeriksa koneksi jaringan lokal & status server antrian...",
@@ -275,14 +298,9 @@ impl LegacyHost {
                 "Meluncurkan browser ke '{}' di {} (always_on_top={})",
                 valid_url,
                 monitor.short_label(),
-                self.config.always_on_top
+                eff_topmost
             ));
-            match self.browser.launch(
-                &browser_exe,
-                &valid_url,
-                &monitor,
-                self.config.always_on_top,
-            ) {
+            match self.browser.launch(&browser_exe, &valid_url, &monitor, eff_topmost) {
                 Ok(()) => {
                     let (kind, text) = if self.preview_on_primary {
                         (
@@ -300,7 +318,7 @@ impl LegacyHost {
                 Err(e) => {
                     self.backdrop.show(
                         &monitor,
-                        self.config.always_on_top,
+                        eff_topmost,
                         "Gagal Membuka Browser Display",
                         &valid_url,
                         &e,
@@ -312,7 +330,7 @@ impl LegacyHost {
             self.backdrop.hide();
             let force_zorder = !self.preview_on_primary && !overlay::is_identify_active();
             self.browser
-                .enforce_monitor_bounds(&monitor, self.config.always_on_top, force_zorder);
+                .enforce_monitor_bounds(&monitor, eff_topmost, force_zorder);
             let (kind, text) = if self.preview_on_primary {
                 (
                     DisplayStateKind::PreviewPrimary,
@@ -331,9 +349,14 @@ impl LegacyHost {
     fn enter_reconnecting_state(&mut self, monitor: &MonitorInfo, url: &str, reason: &str) {
         self.browser.stop();
         let retry = self.config.retry_interval_secs.clamp(2, 60);
+        let eff_topmost = effective_always_on_top(
+            self.config.always_on_top,
+            self.preview_on_primary,
+            self.emergency_hotkey.is_some(),
+        );
         self.backdrop.show(
             monitor,
-            self.config.always_on_top,
+            eff_topmost,
             "Menghubungkan ke Server Antrian...",
             url,
             &format!("{reason} • Mencoba ulang setiap {retry} detik."),
@@ -359,29 +382,57 @@ impl LegacyHost {
             &self.config,
             &self.status_text,
             self.preview_on_primary,
+            self.emergency_hotkey.as_deref(),
         );
     }
 
-    /// Pintasan darurat global (`Ctrl+Alt+Shift+S`):
-    /// segera hentikan browser/backdrop (termasuk saat Always on Top / salah monitor),
-    /// matikan `display_enabled` secara persisten agar watchdog 2,5 detik tidak membukanya lagi,
-    /// lalu buka jendela Pengaturan.
-    fn trigger_emergency_hide(&mut self) {
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+F12`):
+    /// 1. Segera hentikan browser/backdrop terlebih dahulu agar layar petugas langsung bebas,
+    /// 2. Simpan `display_enabled = false` ke disk dan laporkan bila penyimpanan gagal,
+    /// 3. Buka jendela Pengaturan ke depan layar.
+    fn trigger_emergency_hide(&mut self) -> Option<String> {
+        let hk_label = self
+            .emergency_hotkey
+            .clone()
+            .unwrap_or_else(|| "Pintasan Darurat".to_string());
         logger::warn(&format!(
-            "Pintasan darurat ({EMERGENCY_HOTKEY_LABEL}) ditekan! Menyembunyikan display & membuka Pengaturan."
+            "Pintasan darurat ({hk_label}) ditekan! Menyembunyikan display & membuka Pengaturan."
         ));
+
+        // 1. Sembunyikan layar dulu sebelum disk I/O
         apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
-        let _ = self.config.save();
         self.sync_display(false, false);
-        self.set_status(
-            DisplayStateKind::Hidden,
-            format!("Display disembunyikan (Pintasan Darurat {EMERGENCY_HOTKEY_LABEL})"),
-        );
-        self.tray.show_balloon(
-            "Layar Antrian Disembunyikan",
-            "Pintasan darurat Ctrl+Alt+Shift+S aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat.",
-        );
+
+        // 2. Simpan konfigurasi & laporkan jika gagal
+        let save_res = self.config.save();
+        if let Err(ref e) = save_res {
+            logger::warn(&format!(
+                "Emergency hide berhasil menyembunyikan layar, tetapi gagal menyimpan config.json: {e}"
+            ));
+            self.set_status(
+                DisplayStateKind::Hidden,
+                format!("Display disembunyikan ({hk_label}), gagal menyimpan config!"),
+            );
+            self.tray.show_balloon(
+                "Layar Disembunyikan (Gagal Simpan Config)",
+                "Layar antrian sudah disembunyikan, namun config.json gagal disimpan. Display bisa muncul lagi setelah restart.",
+            );
+        } else {
+            self.set_status(
+                DisplayStateKind::Hidden,
+                format!("Display disembunyikan (Pintasan Darurat {hk_label})"),
+            );
+            self.tray.show_balloon(
+                "Layar Antrian Disembunyikan",
+                &format!(
+                    "Pintasan darurat {hk_label} aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat."
+                ),
+            );
+        }
+
+        // 3. Buka jendela Pengaturan (MessageBox error ditampilkan setelah borrow HOST dilepas!)
         self.open_settings();
+        save_res.err()
     }
 
     fn handle_menu_cmd(&mut self, cmd: u32) {
@@ -533,6 +584,43 @@ fn main() {
     let need_delay = is_autostart && config.startup_delay_secs > 0;
     let should_open_settings = !is_autostart || !config.has_valid_url();
 
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S, fallback ke Ctrl+Alt+Shift+F12 (Win7 SP1 / Win10 / Win11)
+    let registered_hotkey = unsafe {
+        if RegisterHotKey(
+            hwnd,
+            HOTKEY_EMERGENCY_HIDE,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'S' as u32,
+        ) != 0
+        {
+            logger::info(&format!(
+                "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif."
+            ));
+            Some(EMERGENCY_HOTKEY_LABEL.to_string())
+        } else {
+            logger::warn(&format!(
+                "Pintasan darurat {EMERGENCY_HOTKEY_LABEL} gagal didaftarkan; mencoba fallback {EMERGENCY_HOTKEY_FALLBACK_LABEL}..."
+            ));
+            if RegisterHotKey(
+                hwnd,
+                HOTKEY_EMERGENCY_HIDE,
+                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                VK_F12,
+            ) != 0
+            {
+                logger::info(&format!(
+                    "Pintasan darurat fallback {EMERGENCY_HOTKEY_FALLBACK_LABEL} aktif."
+                ));
+                Some(EMERGENCY_HOTKEY_FALLBACK_LABEL.to_string())
+            } else {
+                logger::warn(
+                    "Semua pintasan darurat global gagal didaftarkan. Always on Top dibatasi saat Preview Layar Utama; gunakan Alt+F4 / Tray.",
+                );
+                None
+            }
+        }
+    };
+
     let mut host = LegacyHost {
         hwnd,
         taskbar_created_msg,
@@ -545,6 +633,7 @@ fn main() {
         startup_ready: !need_delay,
         shutting_down: false,
         ready_ack_sent: false,
+        emergency_hotkey: registered_hotkey,
         tray,
         browser: BrowserDisplay::new(),
         backdrop: StatusBackdrop::new(),
@@ -558,25 +647,6 @@ fn main() {
         unsafe {
             SetTimer(hwnd, TIMER_STARTUP_DELAY, delay_ms, None);
         }
-    }
-
-    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S (Win7 SP1 / Win10 / Win11)
-    let hotkey_ok = unsafe {
-        RegisterHotKey(
-            hwnd,
-            HOTKEY_EMERGENCY_HIDE,
-            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-            b'S' as u32,
-        ) != 0
-    };
-    if hotkey_ok {
-        logger::info(&format!(
-            "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif."
-        ));
-    } else {
-        logger::warn(&format!(
-            "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} gagal didaftarkan (mungkin dipakai aplikasi lain)."
-        ));
     }
 
     // Watchdog 2.5 detik: cek perubahan topologi monitor & jaga posisi tanpa mencuri fokus
@@ -633,12 +703,15 @@ unsafe extern "system" fn host_wnd_proc(
                         format!("Status: {}", h.status_text),
                         h.config.display_enabled,
                         h.preview_on_primary,
+                        h.emergency_hotkey.clone(),
                     )
                 })
             });
 
-            if let Some((line, enabled, preview)) = snapshot {
-                if let Some(cmd) = show_context_menu_for_hwnd(hwnd, &line, enabled, preview) {
+            if let Some((line, enabled, preview, hotkey)) = snapshot {
+                if let Some(cmd) =
+                    show_context_menu_for_hwnd(hwnd, &line, enabled, preview, hotkey.as_deref())
+                {
                     HOST.with(|slot| {
                         if let Ok(mut borrow) = slot.try_borrow_mut() {
                             if let Some(host) = borrow.as_mut() {
@@ -650,6 +723,28 @@ unsafe extern "system" fn host_wnd_proc(
             }
             return 0;
         }
+    }
+
+    // Khusus WM_HOTKEY: lepaskan borrow HOST sebelum menampilkan MessageBox error (nested message loop)!
+    if msg == WM_HOTKEY && wparam as i32 == HOTKEY_EMERGENCY_HIDE {
+        let save_err = HOST.with(|slot| {
+            if let Ok(mut borrow) = slot.try_borrow_mut() {
+                if let Some(host) = borrow.as_mut() {
+                    return host.trigger_emergency_hide();
+                }
+            }
+            None
+        });
+        if let Some(e) = save_err {
+            settings_wnd::show_modal_notice(
+                "Gagal Menyimpan Konfigurasi",
+                &format!(
+                    "Layar antrian berhasil disembunyikan, tetapi gagal menyimpan status ke config.json ({e}).\nDisplay dapat muncul kembali setelah restart komputer."
+                ),
+                true,
+            );
+        }
+        return 0;
     }
 
     HOST.with(|slot| {
@@ -724,12 +819,6 @@ unsafe extern "system" fn host_wnd_proc(
                 launch_manual_updater();
                 0
             }
-            WM_HOTKEY => {
-                if wparam as i32 == HOTKEY_EMERGENCY_HIDE {
-                    host.trigger_emergency_hide();
-                }
-                0
-            }
             WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
                 SetTimer(hwnd, TIMER_DISPLAY_DEBOUNCE, 600, None);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -761,13 +850,25 @@ unsafe extern "system" fn host_wnd_proc(
                                 if host.browser.is_running() {
                                     let force_zorder =
                                         !host.preview_on_primary && !overlay::is_identify_active();
+                                    let eff_topmost = effective_always_on_top(
+                                        host.config.always_on_top,
+                                        host.preview_on_primary,
+                                        host.emergency_hotkey.is_some(),
+                                    );
                                     host.browser.enforce_monitor_bounds(
                                         &mon,
-                                        host.config.always_on_top,
+                                        eff_topmost,
                                         force_zorder,
                                     );
+                                } else if host.preview_on_primary {
+                                    // User menutup browser Preview secara manual (mis. Alt+F4):
+                                    // JANGAN respawn terus-menerus ke Layar Utama; matikan Preview & buka Pengaturan.
+                                    logger::info("Browser Preview ditutup oleh user; menonaktifkan Preview Layar Utama.");
+                                    host.preview_on_primary = false;
+                                    host.sync_display(false, false);
+                                    host.open_settings();
                                 } else {
-                                    // Browser sempat tertutup -> hidupkan ulang otomatis tanpa reset health
+                                    // Browser layar kedua sempat tertutup -> hidupkan ulang otomatis tanpa reset health
                                     host.sync_display(false, false);
                                 }
                             }
@@ -810,5 +911,13 @@ mod tests {
         assert!(!cfg.display_enabled);
         assert!(!preview);
         assert!(cfg.always_on_top);
+    }
+
+    #[test]
+    fn legacy_preview_disables_always_on_top_when_emergency_hotkey_unavailable() {
+        assert!(!effective_always_on_top(true, true, false));
+        assert!(effective_always_on_top(true, true, true));
+        assert!(effective_always_on_top(true, false, false));
+        assert!(!effective_always_on_top(false, false, true));
     }
 }

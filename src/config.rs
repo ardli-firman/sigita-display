@@ -153,6 +153,7 @@ pub struct RuntimeStatus {
     pub preview_on_primary: bool,
     pub display_enabled: bool,
     pub monitor_count: usize,
+    pub emergency_hotkey: Option<String>,
     pub last_error: Option<String>,
     pub updated_at: String,
 }
@@ -167,6 +168,7 @@ impl Default for RuntimeStatus {
             preview_on_primary: false,
             display_enabled: true,
             monitor_count: 1,
+            emergency_hotkey: None,
             last_error: None,
             updated_at: String::new(),
         }

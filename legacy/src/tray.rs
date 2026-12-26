@@ -174,6 +174,7 @@ pub fn show_context_menu_for_hwnd(
     status_line: &str,
     display_enabled: bool,
     preview_on_primary: bool,
+    emergency_hotkey: Option<&str>,
 ) -> Option<u32> {
     unsafe {
         let hmenu = CreatePopupMenu();
@@ -192,11 +193,15 @@ pub fn show_context_menu_for_hwnd(
         let reload_w = to_wide_null("Reload Halaman Antrian");
         AppendMenuW(hmenu, MF_STRING, MENU_RELOAD as usize, reload_w.as_ptr());
 
-        let toggle_w = to_wide_null(if display_enabled {
-            "Sembunyikan Layar Antrian\tCtrl+Alt+Shift+S"
+        let toggle_str = if display_enabled {
+            match emergency_hotkey {
+                Some(hk) => format!("Sembunyikan Layar Antrian\t{hk}"),
+                None => "Sembunyikan Layar Antrian".to_string(),
+            }
         } else {
-            "Tampilkan Layar Antrian"
-        });
+            "Tampilkan Layar Antrian".to_string()
+        };
+        let toggle_w = to_wide_null(&toggle_str);
         AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_DISPLAY as usize, toggle_w.as_ptr());
 
         let id_w = to_wide_null("Identifikasi Layar (Nomor & GPU)");

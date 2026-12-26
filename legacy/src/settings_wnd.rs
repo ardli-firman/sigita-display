@@ -56,6 +56,8 @@ const ID_BTN_TRAY: i32 = 1018;
 const ID_BTN_UNINSTALL: i32 = 1019;
 const ID_BTN_CHECK_UPDATE: i32 = 1020;
 const ID_BTN_OPEN_LOG: i32 = 1021;
+const ID_LBL_HOTKEY_TITLE: i32 = 1022;
+const ID_LBL_HOTKEY_DESC: i32 = 1023;
 
 struct SettingsDialogState {
     hwnd: HWND,
@@ -64,10 +66,21 @@ struct SettingsDialogState {
     font_bold: HFONT,
     monitors: Vec<MonitorInfo>,
     preview_on_primary: bool,
+    emergency_hotkey: Option<String>,
 }
 
 thread_local! {
     static DIALOG_STATE: RefCell<Option<SettingsDialogState>> = const { RefCell::new(None) };
+}
+
+pub fn show_modal_notice(title: &str, body: &str, is_error: bool) {
+    let hwnd = DIALOG_STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|d| d.hwnd))
+            .unwrap_or(0)
+    });
+    show_msg(hwnd, title, body, is_error);
 }
 
 pub fn open_or_focus_settings(
@@ -75,11 +88,16 @@ pub fn open_or_focus_settings(
     config: &AppConfig,
     status_text: &str,
     preview_on_primary: bool,
+    emergency_hotkey: Option<&str>,
 ) {
-    let existing = DIALOG_STATE.with(|s| s.borrow().as_ref().map(|d| d.hwnd));
+    let existing = DIALOG_STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|d| d.hwnd))
+    });
     if let Some(hwnd) = existing {
         if hwnd != 0 {
-            refresh_controls(hwnd, config, status_text, preview_on_primary);
+            refresh_controls(hwnd, config, status_text, preview_on_primary, emergency_hotkey);
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
@@ -138,17 +156,20 @@ pub fn open_or_focus_settings(
     build_controls(hwnd, hinst, font_regular, font_bold);
 
     DIALOG_STATE.with(|s| {
-        *s.borrow_mut() = Some(SettingsDialogState {
-            hwnd,
-            host_hwnd,
-            font_regular,
-            font_bold,
-            monitors: Vec::new(),
-            preview_on_primary,
-        });
+        if let Ok(mut b) = s.try_borrow_mut() {
+            *b = Some(SettingsDialogState {
+                hwnd,
+                host_hwnd,
+                font_regular,
+                font_bold,
+                monitors: Vec::new(),
+                preview_on_primary,
+                emergency_hotkey: emergency_hotkey.map(|v| v.to_string()),
+            });
+        }
     });
 
-    refresh_controls(hwnd, config, status_text, preview_on_primary);
+    refresh_controls(hwnd, config, status_text, preview_on_primary, emergency_hotkey);
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -174,7 +195,7 @@ pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
             if preview_on_primary {
                 "Matikan Preview"
             } else {
-                "Preview Layar Utama"
+                "Simpan & Preview"
             },
         );
     }
@@ -241,7 +262,7 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 30, 214, 586, 200, ID_COMBO_MON, f_reg);
     mk("BUTTON", "Scan Ulang Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 30, 254, 140, 30, ID_BTN_RESCAN, f_reg);
     mk("BUTTON", "Identifikasi Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 180, 254, 150, 30, ID_BTN_IDENTIFY, f_reg);
-    mk("BUTTON", "Preview Layar Utama", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 254, 170, 30, ID_BTN_PREVIEW, f_reg);
+    mk("BUTTON", "Simpan & Preview", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 254, 170, 30, ID_BTN_PREVIEW, f_reg);
 
     // Group 3: Browser & Perilaku Windows
     mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 310, 616, 260, 0, f_bold);
@@ -259,8 +280,8 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 480, 170, 22, 0, f_reg);
     mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 476, 60, 24, ID_EDIT_RETRY, f_reg);
 
-    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 512, 586, 20, 0, f_bold);
-    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan Ctrl+Alt+Shift+S untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 532, 586, 32, 0, f_reg);
+    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 512, 586, 20, ID_LBL_HOTKEY_TITLE, f_bold);
+    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan pintasan darurat untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 532, 586, 32, ID_LBL_HOTKEY_DESC, f_reg);
 
     // Bottom buttons
     mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 584, 134, 32, ID_BTN_UNINSTALL, f_reg);
@@ -274,6 +295,7 @@ fn refresh_controls(
     config: &AppConfig,
     status_text: &str,
     preview_on_primary: bool,
+    emergency_hotkey: Option<&str>,
 ) {
     let monitors = enumerate_monitors();
     set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
@@ -309,15 +331,45 @@ fn refresh_controls(
         if preview_on_primary {
             "Matikan Preview"
         } else {
-            "Preview Layar Utama"
+            "Simpan & Preview"
         },
     );
+
+    if let Some(hk) = emergency_hotkey {
+        set_ctrl_text(
+            hwnd,
+            ID_LBL_HOTKEY_TITLE,
+            &format!("Pintasan Darurat Aktif: {hk}"),
+        );
+        set_ctrl_text(
+            hwnd,
+            ID_LBL_HOTKEY_DESC,
+            &format!(
+                "Jika layar antrian salah monitor / menutupi layar utama, tekan {hk} kapan saja untuk langsung menyembunyikan display & buka Pengaturan."
+            ),
+        );
+    } else {
+        set_ctrl_text(
+            hwnd,
+            ID_LBL_HOTKEY_TITLE,
+            "Peringatan: Pintasan Darurat Global Tidak Terdaftar",
+        );
+        set_ctrl_text(
+            hwnd,
+            ID_LBL_HOTKEY_DESC,
+            "Always on Top dinonaktifkan otomatis saat Preview Layar Utama. Gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup display.",
+        );
+    }
 
     populate_monitor_combo(hwnd, &monitors, config.preferred_monitor_id.as_deref());
 
     DIALOG_STATE.with(|s| {
-        if let Some(ref mut st) = *s.borrow_mut() {
-            st.monitors = monitors;
+        if let Ok(mut b) = s.try_borrow_mut() {
+            if let Some(ref mut st) = *b {
+                st.monitors = monitors;
+                st.preview_on_primary = preview_on_primary;
+                st.emergency_hotkey = emergency_hotkey.map(|v| v.to_string());
+            }
         }
     });
 }
@@ -428,7 +480,9 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
     };
 
     let (pref_id, pref_label, host_hwnd) = DIALOG_STATE.with(|s| {
-        let borrow = s.borrow();
+        let Ok(borrow) = s.try_borrow() else {
+            return (None, None, 0);
+        };
         let Some(ref st) = *borrow else {
             return (None, None, 0);
         };
@@ -516,7 +570,12 @@ unsafe extern "system" fn settings_wnd_proc(
     match msg {
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
-            let host_hwnd = DIALOG_STATE.with(|s| s.borrow().as_ref().map(|d| d.host_hwnd).unwrap_or(0));
+            let host_hwnd = DIALOG_STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|d| d.host_hwnd))
+                    .unwrap_or(0)
+            });
             match id {
                 ID_BTN_SAVE => handle_save(hwnd),
                 ID_BTN_TRAY => {
@@ -524,33 +583,82 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 ID_BTN_RESCAN => {
                     let mons = enumerate_monitors();
+                    let count = mons.len();
                     let cfg = AppConfig::load();
                     populate_monitor_combo(hwnd, &mons, cfg.preferred_monitor_id.as_deref());
                     DIALOG_STATE.with(|s| {
-                        if let Some(ref mut st) = *s.borrow_mut() {
-                            st.monitors = mons;
+                        if let Ok(mut b) = s.try_borrow_mut() {
+                            if let Some(ref mut st) = *b {
+                                st.monitors = mons;
+                            }
                         }
                     });
+                    show_msg(
+                        hwnd,
+                        "Scan Monitor Selesai",
+                        &format!("{count} layar aktif berhasil dideteksi."),
+                        false,
+                    );
                 }
                 ID_BTN_IDENTIFY => {
                     if host_hwnd != 0 {
                         PostMessageW(host_hwnd, WM_SETTINGS_IDENTIFY, 0, 0);
                     }
+                    show_msg(
+                        hwnd,
+                        "Identifikasi Layar Aktif",
+                        "Nomor layar, resolusi, dan info GPU ditampilkan di setiap monitor selama 4 detik.",
+                        false,
+                    );
                 }
                 ID_BTN_PREVIEW => {
-                    let is_currently_preview = DIALOG_STATE
-                        .with(|s| s.borrow().as_ref().map(|d| d.preview_on_primary).unwrap_or(false));
-                    if !is_currently_preview && !save_form_and_apply(hwnd) {
-                        return 0;
-                    }
-                    if host_hwnd != 0 {
-                        PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
+                    let (is_currently_preview, hotkey) = DIALOG_STATE.with(|s| {
+                        s.try_borrow()
+                            .ok()
+                            .and_then(|b| {
+                                b.as_ref()
+                                    .map(|d| (d.preview_on_primary, d.emergency_hotkey.clone()))
+                            })
+                            .unwrap_or((false, None))
+                    });
+                    if !is_currently_preview {
+                        if !save_form_and_apply(hwnd) {
+                            return 0;
+                        }
+                        // Tampilkan modal instruksi keluar SEBELUM Preview menutupi layar
+                        // agar MessageBoxW tidak pernah tertimbun di balik layar Preview fullscreen!
+                        let body = match hotkey {
+                            Some(hk) => format!(
+                                "Pengaturan telah disimpan.\nSetelah Anda klik OK, Preview akan ditampilkan penuh di Layar Utama.\nTekan {hk}, Alt+F4, atau klik System Tray untuk menutup Preview."
+                            ),
+                            None => "Pengaturan telah disimpan.\nPeringatan: Pintasan darurat global tidak terdaftar, sehingga Always on Top dinonaktifkan otomatis selama Preview.\nSetelah klik OK, gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup Preview.".to_string(),
+                        };
+                        show_msg(hwnd, "Siap Tampilkan Preview Layar Utama", &body, false);
+                        if host_hwnd != 0 {
+                            PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
+                        }
+                    } else {
+                        if host_hwnd != 0 {
+                            PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
+                        }
+                        show_msg(
+                            hwnd,
+                            "Preview Layar Utama Dimatikan",
+                            "Mode Preview di Layar Utama telah dimatikan.",
+                            false,
+                        );
                     }
                 }
                 ID_BTN_RELOAD => {
                     if host_hwnd != 0 {
                         PostMessageW(host_hwnd, WM_SETTINGS_RELOAD, 0, 0);
                     }
+                    show_msg(
+                        hwnd,
+                        "Halaman Antrian Dimuat Ulang",
+                        "Perintah muat ulang halaman antrian telah dikirim.",
+                        false,
+                    );
                 }
                 ID_BTN_UNINSTALL => {
                     if host_hwnd != 0 {
@@ -558,7 +666,20 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 ID_BTN_CHECK_UPDATE => {
-                    if host_hwnd != 0 {
+                    let has_launcher = std::env::var("SIGITA_LAUNCHER_EXE")
+                        .ok()
+                        .map(|v| std::path::PathBuf::from(v.trim()))
+                        .map(|p| p.exists())
+                        .unwrap_or(false);
+                    if !has_launcher {
+                        show_msg(
+                            hwnd,
+                            "Updater Memerlukan Launcher Universal",
+                            "Fitur Cek Update Manual tersedia saat aplikasi dijalankan dari file tunggal sigita-display.exe Universal.",
+                            true,
+                        );
+                    } else if host_hwnd != 0 {
+                        // Biarkan dialog updater sendiri tampil tanpa menumpuk MessageBox kedua
                         PostMessageW(host_hwnd, WM_SETTINGS_CHECK_UPDATE, 0, 0);
                     }
                 }
