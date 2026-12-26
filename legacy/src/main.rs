@@ -160,10 +160,7 @@ impl LegacyHost {
     fn handle_alert_primary_action(&mut self, code: usize) {
         match code {
             1 => self.sync_display(false, false),
-            2 => {
-                self.server_degraded_reason = None;
-                self.sync_display(true, true);
-            }
+            2 => self.sync_display(true, true),
             3 => {
                 self.config.display_enabled = true;
                 let _ = self.config.save();
@@ -408,6 +405,24 @@ impl LegacyHost {
                 self.server_degraded_reason = None;
                 self.enter_reconnecting_state(&monitor, &valid_url, &reason);
                 return;
+            }
+            HealthResult::Unverified(reason) => {
+                logger::warn(&format!("Health check HTTPS tidak terverifikasi: {reason}"));
+                // Jangan setujui restart browser paksa & jangan hapus status degraded saat HTTPS tidak terverifikasi,
+                // namun tetap izinkan perpindahan ke URL baru bila petugas mengubah URL di Pengaturan!
+                let url_changed = self.browser.current_url() != valid_url;
+                self.pending_browser_restart = false;
+                if !url_changed
+                    && self.browser.is_running()
+                    && !self.browser.window_closed_by_user()
+                {
+                    self.backdrop.hide();
+                    let force_zorder = !self.preview_on_primary && !overlay::is_identify_active();
+                    self.browser
+                        .enforce_monitor_bounds(&monitor, eff_topmost, force_zorder);
+                    self.sync_primary_alert();
+                    return;
+                }
             }
             HealthResult::Healthy => {
                 if self.server_degraded_reason.is_some() {
@@ -919,10 +934,16 @@ unsafe extern "system" fn host_wnd_proc(
             WM_APP_HEALTH_UPDATE => {
                 // Status kesehatan server/LAN berubah:
                 // - Jika pulih (`Healthy`) dan browser belum jalan atau ada permintaan reload manual -> launch/restart!
+                // - Jika `Unverified` (WinHTTP tak tersedia) -> hanya launch bila browser belum berjalan,
+                //   JANGAN setujui restart paksa pada browser yang sudah tampil!
                 // - Jika pulih (`Healthy`) otomatis dan browser sudah jalan -> cukup hapus alert layar utama tanpa kedip!
-                let healthy_now = matches!(host.health.current_result(), HealthResult::Healthy);
-                let need_launch =
-                    healthy_now && (!host.browser.is_running() || host.pending_browser_restart);
+                let need_launch = match host.health.current_result() {
+                    HealthResult::Healthy => {
+                        !host.browser.is_running() || host.pending_browser_restart
+                    }
+                    HealthResult::Unverified(_) => !host.browser.is_running(),
+                    _ => false,
+                };
                 host.sync_display(need_launch, false);
                 0
             }

@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::mem::{size_of, transmute};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,16 +17,21 @@ use crate::config::parse_host_port;
 
 pub const WM_APP_HEALTH_UPDATE: u32 = 0x8000 + 60;
 
-/// Total batas waktu seluruh probe (multi-IP connect + HTTP read) dikunci ketat <= 8 detik
-/// agar tidak pernah melampaui jendela ACK updater (15 dtk) walau ada beberapa IP gagal.
+/// Total batas waktu seluruh probe (termasuk DNS, multi-IP connect, dan seluruh fase WinHTTP)
+/// dikunci ketat <= 8 detik agar tidak pernah melampaui jendela ACK updater (15 dtk).
 const TOTAL_PROBE_BUDGET_MS: u64 = 8000;
 const PER_ADDR_CONNECT_CAP_MS: u64 = 2500;
+const MAX_INFLIGHT_DNS_LOOKUPS: usize = 4;
+
+static INFLIGHT_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthResult {
     /// Pemeriksaan awal sedang berjalan di background thread (tidak memblokir UI thread!).
     Checking,
     Healthy,
+    /// Port HTTPS terbuka namun status HTTP / sertifikat tidak dapat diverifikasi (WinHTTP gagal dimuat).
+    Unverified(String),
     Unhealthy(String),
 }
 
@@ -100,6 +106,12 @@ impl HealthMonitor {
                                         st.consecutive_failures = 0;
                                         st.last_result = HealthResult::Healthy;
                                         prev != HealthResult::Healthy
+                                    }
+                                    HealthResult::Unverified(reason) => {
+                                        let next = HealthResult::Unverified(reason);
+                                        let changed = prev != next;
+                                        st.last_result = next;
+                                        changed
                                     }
                                     HealthResult::Unhealthy(reason) => {
                                         st.consecutive_failures =
@@ -186,13 +198,23 @@ impl Drop for HealthMonitor {
 
 pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
     let total_deadline = Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS);
+    let mut unverified_reason: Option<String> = None;
     for url in urls {
-        let res = check_url_health_inner(url, allow_insecure_https, total_deadline);
-        if matches!(res, HealthResult::Unhealthy(_)) {
-            return res;
+        match check_url_health_inner(url, allow_insecure_https, total_deadline) {
+            HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
+            HealthResult::Unverified(r) => {
+                if unverified_reason.is_none() {
+                    unverified_reason = Some(r);
+                }
+            }
+            HealthResult::Healthy | HealthResult::Checking => {}
         }
     }
-    HealthResult::Healthy
+    if let Some(r) = unverified_reason {
+        HealthResult::Unverified(r)
+    } else {
+        HealthResult::Healthy
+    }
 }
 
 #[cfg(test)]
@@ -204,10 +226,89 @@ pub fn check_url_health(valid_url: &str) -> HealthResult {
     )
 }
 
+/// Membagi sisa budget waktu ke 4 fase WinHTTP (resolve, connect, send, receive) sehingga
+/// TOTAL akumulasi seluruh fase dijamin `<= rem_ms`.
+pub fn split_winhttp_timeouts(rem_ms: i32) -> Option<(i32, i32, i32, i32)> {
+    if rem_ms < 400 {
+        return None;
+    }
+    let resolve = ((rem_ms as i64 * 20) / 100).clamp(100, 1500) as i32;
+    let connect = ((rem_ms as i64 * 25) / 100).clamp(100, 2000) as i32;
+    let send = ((rem_ms as i64 * 15) / 100).clamp(100, 1000) as i32;
+    let recv = (rem_ms - resolve - connect - send).max(100);
+    let total = resolve + connect + send + recv;
+    let adj_recv = if total > rem_ms {
+        (recv - (total - rem_ms)).max(50)
+    } else {
+        recv
+    };
+    Some((resolve, connect, send, adj_recv))
+}
+
+/// Resolusi DNS berbatas waktu (fast-path nol-thread untuk IP LAN seperti `192.168.x.x`).
+fn resolve_socket_addrs_with_timeout(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, String> {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(format!(
+            "Waktu resolusi DNS '{host}' habis (Timeout)"
+        ));
+    }
+
+    // Batasi jumlah thread DNS in-flight (<= MAX_INFLIGHT_DNS_LOOKUPS) agar DNS blackholed
+    // pada kiosk 24/7 tidak pernah menimbulkan thread leak tak terbatas!
+    let prev = INFLIGHT_DNS_LOOKUPS.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_INFLIGHT_DNS_LOOKUPS {
+        INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        return Err(format!(
+            "Resolusi DNS '{host}' sedang padat / timeout berulang"
+        ));
+    }
+
+    struct DnsSlotGuard;
+    impl Drop for DnsSlotGuard {
+        fn drop(&mut self) {
+            INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let dns_budget = rem.min(Duration::from_millis(PER_ADDR_CONNECT_CAP_MS));
+    let host_owned = trimmed.to_string();
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = thread::Builder::new()
+        .name("sigita-legacy-dns".to_string())
+        .spawn(move || {
+            let _guard = DnsSlotGuard;
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        });
+    if spawn_res.is_err() {
+        INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        return Err(format!("Gagal memulai resolusi DNS '{host}'"));
+    }
+
+    match rx.recv_timeout(dns_budget) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(_) => Err(format!("Host '{host}' tidak ditemukan (cek jaringan LAN)")),
+        Err(_) => Err(format!("Waktu resolusi DNS '{host}' habis (Timeout)")),
+    }
+}
+
 /// Mengecek kesehatan server antrian lokal (dijalankan HANYA dari background thread!):
-/// - Seluruh rangkaian connect multi-IP + HTTP read dibatasi oleh `deadline` (<= 8 dtk).
+/// - Seluruh rangkaian DNS + connect multi-IP + HTTP/HTTPS read dibatasi oleh `deadline` (<= 8 dtk).
 /// - `http://`: TCP connect + HTTP `GET` + validasi status HTTP `< 400`.
-/// - `https://`: validasi status HTTP `< 400` + validasi sertifikat ketat (default) via dynamic `winhttp.dll`.
+/// - `https://`: validasi status HTTP `< 400` + sertifikat ketat via dynamic `winhttp.dll`;
+///   bila WinHTTP tak tersedia, mengembalikan `Unverified` (BUKAN `Healthy`).
 fn check_url_health_inner(
     valid_url: &str,
     allow_insecure_https: bool,
@@ -227,8 +328,9 @@ fn check_url_health_inner(
         return HealthResult::Unhealthy("Format URL tidak valid".to_string());
     };
 
-    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else {
-        return HealthResult::Unhealthy(format!("Host '{host}' tidak ditemukan (cek jaringan LAN)"));
+    let addrs = match resolve_socket_addrs_with_timeout(&host, port, deadline) {
+        Ok(a) => a,
+        Err(reason) => return HealthResult::Unhealthy(reason),
     };
 
     let mut stream_opt = None;
@@ -253,7 +355,10 @@ fn check_url_health_inner(
     };
 
     if valid_url.starts_with("https://") {
-        return HealthResult::Healthy;
+        // Port 443 terbuka, namun WinHTTP gagal/tidak tersedia -> JANGAN laporkan Healthy!
+        return HealthResult::Unverified(format!(
+            "Port HTTPS {host}:{port} terbuka, namun sertifikat & status HTTP tidak terverifikasi (WinHTTP tidak tersedia)"
+        ));
     }
 
     let rem_write = deadline
@@ -346,18 +451,19 @@ pub fn evaluate_http_response_head(response_head: &str) -> HealthResult {
 }
 
 /// Probe HTTPS status code menggunakan `winhttp.dll` yang dimuat dinamis (nol static import Win7).
-/// Validasi sertifikat HTTPS AKTIF secara default (selaras dengan browser/Windows trust store).
+/// Total akumulasi 4 fase timeout WinHTTP dikunci ketat `<= rem_ms`.
 fn check_https_via_winhttp(
     valid_url: &str,
     allow_insecure_https: bool,
     deadline: Instant,
 ) -> Option<HealthResult> {
     let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
-    if rem_ms <= 0 {
+    let Some((resolve_ms, connect_ms, send_ms, recv_ms)) = split_winhttp_timeouts(rem_ms) else {
         return Some(HealthResult::Unhealthy(
             "Waktu respons server habis (Timeout)".to_string(),
         ));
-    }
+    };
+
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
@@ -458,10 +564,7 @@ fn check_https_via_winhttp(
                 size_of::<u32>() as u32,
             );
         }
-        // Batas waktu terukur mengikuti sisa budget total agar selalu selesai jauh di bawah 15 dtk ACK updater
-        let step_ms = rem_ms.min(2500).max(200);
-        let recv_ms = rem_ms.min(5000).max(200);
-        let _ = set_timeouts(session, step_ms, step_ms, step_ms, recv_ms);
+        let _ = set_timeouts(session, resolve_ms, connect_ms, send_ms, recv_ms);
 
         let host_w = to_wide_null(&host);
         let conn = connect(session, host_w.as_ptr(), port, 0);
@@ -701,5 +804,15 @@ mod tests {
         let _ = h1.join();
         let _ = h2.join();
         assert!(matches!(res, HealthResult::Unhealthy(_)));
+    }
+
+    #[test]
+    fn legacy_winhttp_phase_timeouts_never_exceed_remaining_budget() {
+        assert!(split_winhttp_timeouts(300).is_none());
+        for rem in [400, 1000, 3000, 6000, 8000] {
+            let (r, c, s, rv) = split_winhttp_timeouts(rem).unwrap();
+            assert!(r > 0 && c > 0 && s > 0 && rv > 0);
+            assert!(r + c + s + rv <= rem);
+        }
     }
 }

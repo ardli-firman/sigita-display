@@ -1,10 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
@@ -154,51 +155,167 @@ pub fn apply_prevent_sleep(active: bool) {
     }
 }
 
+#[derive(Debug, Clone)]
+struct EndpointHealth {
+    consecutive_failures: u32,
+    degraded: bool,
+    last_url: String,
+    is_get: bool,
+    last_seen: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct AjaxHealthTracker {
     page_url: String,
-    consecutive_failures: u32,
+    endpoints: HashMap<String, EndpointHealth>,
     reported_degraded: bool,
 }
 
 impl AjaxHealthTracker {
+    const MAX_TRACKED_ENDPOINTS: usize = 64;
+
     pub fn reset_for_url(&mut self, url: &str) {
         self.page_url = url.to_string();
-        self.consecutive_failures = 0;
+        self.endpoints.clear();
         self.reported_degraded = false;
     }
 
     pub fn clear(&mut self) {
-        self.consecutive_failures = 0;
+        self.endpoints.clear();
         self.reported_degraded = false;
     }
 
-    /// Memproses respons subresource WebView2 untuk mendeteksi endpoint AJAX/API SIMRS yang
-    /// mengembalikan 500/502/503/504/408/429 walau halaman utama masih 200 OK.
-    /// Mengembalikan `Some(true)` saat pulih, `Some(false)` saat gangguan (>= 2x beruntun), `None` bila tidak berubah.
-    pub fn observe_response(&mut self, request_url: &str, status_code: i32) -> Option<bool> {
-        let ok = classify_ajax_response(&self.page_url, request_url, status_code)?;
-        if ok {
-            self.consecutive_failures = 0;
-            if self.reported_degraded {
-                self.reported_degraded = false;
-                return Some(true);
-            }
-            None
+    /// Memproses respons subresource WebView2 per-endpoint (isolasi penuh antar endpoint seperti
+    /// `/api/jam` vs `/api/nomor` & tahan query cache-buster jQuery/CI4 seperti `?_=1735...`).
+    /// - Gangguan terdeteksi bila SATU endpoint gagal >= 2x beruntun (tidak bisa di-reset oleh 200 OK endpoint lain!).
+    /// - Pulih (`Some(true)`) HANYA ketika SEMUA endpoint yang sebelumnya bermasalah benar-benar kembali 200..399.
+    pub fn observe_response(
+        &mut self,
+        request_url: &str,
+        method: &str,
+        status_code: i32,
+    ) -> Option<bool> {
+        let method_upper = if method.trim().is_empty() {
+            "GET".to_string()
         } else {
-            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            if self.consecutive_failures >= 2 && !self.reported_degraded {
-                self.reported_degraded = true;
-                return Some(false);
+            method.trim().to_ascii_uppercase()
+        };
+        let (base_key, ok) = classify_ajax_response(&self.page_url, request_url, status_code)?;
+        let endpoint_key = format!("{method_upper} {base_key}");
+        let now = Instant::now();
+        let is_get = method_upper == "GET";
+
+        if !self.endpoints.contains_key(&endpoint_key)
+            && self.endpoints.len() >= Self::MAX_TRACKED_ENDPOINTS
+        {
+            // Evict entri sehat paling lama terlebih dahulu agar entri degraded tidak pernah hilang
+            let victim = self
+                .endpoints
+                .iter()
+                .filter(|(_, v)| !v.degraded)
+                .min_by_key(|(_, v)| v.last_seen)
+                .or_else(|| self.endpoints.iter().min_by_key(|(_, v)| v.last_seen))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                self.endpoints.remove(&k);
             }
+        }
+
+        let entry = self
+            .endpoints
+            .entry(endpoint_key)
+            .or_insert_with(|| EndpointHealth {
+                consecutive_failures: 0,
+                degraded: false,
+                last_url: request_url.to_string(),
+                is_get,
+                last_seen: now,
+            });
+        entry.last_url = request_url.to_string();
+        entry.is_get = is_get;
+        entry.last_seen = now;
+
+        if ok {
+            entry.consecutive_failures = 0;
+            entry.degraded = false;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            if entry.consecutive_failures >= 2 {
+                entry.degraded = true;
+            }
+        }
+
+        let any_degraded = self.endpoints.values().any(|e| e.degraded);
+        if any_degraded && !self.reported_degraded {
+            self.reported_degraded = true;
+            Some(false)
+        } else if !any_degraded && self.reported_degraded {
+            self.reported_degraded = false;
+            Some(true)
+        } else {
             None
         }
+    }
+
+    /// Mengembalikan daftar URL endpoint `GET` yang sedang degraded (untuk di-probe saat Safe Reload)
+    /// serta flag apakah ada endpoint non-GET (mis. `POST` CI4/PHP) yang juga sedang degraded.
+    pub fn degraded_probe_info(&self) -> (Vec<String>, bool) {
+        let mut get_urls = Vec::new();
+        let mut has_unprobeable = false;
+        for ep in self.endpoints.values().filter(|e| e.degraded) {
+            if ep.is_get {
+                if !get_urls.contains(&ep.last_url) {
+                    get_urls.push(ep.last_url.clone());
+                }
+            } else {
+                has_unprobeable = true;
+            }
+        }
+        (get_urls, has_unprobeable)
+    }
+}
+
+/// Menormalisasi kunci endpoint AJAX agar cache-buster query (seperti jQuery `?_=...`, `?t=...`,
+/// `?timestamp=...` yang umum dipakai CI4/PHP) tetap dikelompokkan ke endpoint yang sama,
+/// sambil mempertahankan parameter fungsional seperti `?poli=1` atau `?loket=2`.
+fn normalize_ajax_endpoint_key(req: &url::Url) -> String {
+    let scheme = req.scheme().to_ascii_lowercase();
+    let host = req.host_str().unwrap_or_default().to_ascii_lowercase();
+    let port = req.port_or_known_default().unwrap_or(0);
+    let path = req.path();
+
+    const CACHE_BUSTER_KEYS: &[&str] = &[
+        "_", "t", "ts", "_ts", "time", "timestamp", "nocache", "rand", "random", "cb", "cachebust",
+    ];
+    let mut stable_params: Vec<(String, String)> = req
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !CACHE_BUSTER_KEYS.iter().any(|cb| *cb == kl)
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    stable_params.sort();
+
+    if stable_params.is_empty() {
+        format!("{scheme}://{host}:{port}{path}")
+    } else {
+        let qs = stable_params
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{scheme}://{host}:{port}{path}?{qs}")
     }
 }
 
 /// Mengklasifikasikan apakah sebuah respons subresource merupakan request data/API same-origin yang
 /// relevan untuk kesehatan AJAX antrian SIMRS (mengabaikan aset statis seperti gambar/font/audio/CSS).
-pub fn classify_ajax_response(page_url: &str, request_url: &str, status_code: i32) -> Option<bool> {
+pub fn classify_ajax_response(
+    page_url: &str,
+    request_url: &str,
+    status_code: i32,
+) -> Option<(String, bool)> {
     let page = url::Url::parse(page_url).ok()?;
     let req = url::Url::parse(request_url).ok()?;
 
@@ -219,10 +336,11 @@ pub fn classify_ajax_response(page_url: &str, request_url: &str, status_code: i3
         return None;
     }
 
+    let key = normalize_ajax_endpoint_key(&req);
     if status_code >= 500 || status_code == 408 || status_code == 429 {
-        Some(false)
+        Some((key, false))
     } else if (200..400).contains(&status_code) {
-        Some(true)
+        Some((key, true))
     } else {
         None
     }
@@ -334,6 +452,10 @@ impl DisplayWindow {
 
     pub fn is_ajax_degraded(&self) -> bool {
         self.ajax_tracker.borrow().reported_degraded
+    }
+
+    pub fn degraded_ajax_probe_info(&self) -> (Vec<String>, bool) {
+        self.ajax_tracker.borrow().degraded_probe_info()
     }
 
     /// Membuat atau membuat ulang instance WebView2 (berguna saat boot maupun recovery GPU/crash).
@@ -545,27 +667,41 @@ impl DisplayWindow {
                     let Some(args) = args else {
                         return Ok(());
                     };
-                    let (req_url_opt, status_code) = unsafe {
-                        let req_url = args.Request().ok().and_then(|req| {
-                            let mut uri_ptr = PWSTR::null();
-                            if req.Uri(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
-                                let s = uri_ptr.to_string().ok();
-                                CoTaskMemFree(Some(uri_ptr.0 as *const std::ffi::c_void));
-                                s
-                            } else {
-                                None
+                    let (req_url_opt, method_str, status_code) = unsafe {
+                        let (req_url, method) = match args.Request() {
+                            Ok(req) => {
+                                let mut uri_ptr = PWSTR::null();
+                                let url_s = if req.Uri(&mut uri_ptr).is_ok() && !uri_ptr.is_null() {
+                                    let s = uri_ptr.to_string().ok();
+                                    CoTaskMemFree(Some(uri_ptr.0 as *const std::ffi::c_void));
+                                    s
+                                } else {
+                                    None
+                                };
+                                let mut m_ptr = PWSTR::null();
+                                let m_s = if req.Method(&mut m_ptr).is_ok() && !m_ptr.is_null() {
+                                    let s = m_ptr.to_string().unwrap_or_default();
+                                    CoTaskMemFree(Some(m_ptr.0 as *const std::ffi::c_void));
+                                    s
+                                } else {
+                                    String::new()
+                                };
+                                (url_s, m_s)
                             }
-                        });
+                            Err(_) => (None, String::new()),
+                        };
                         let mut code = 0i32;
                         if let Ok(resp) = args.Response() {
                             let _ = resp.StatusCode(&mut code);
                         }
-                        (req_url, code)
+                        (req_url, method, code)
                     };
 
                     if let Some(req_url) = req_url_opt {
                         if let Ok(mut tracker) = ajax_tracker_cb.try_borrow_mut() {
-                            if let Some(is_healthy) = tracker.observe_response(&req_url, status_code) {
+                            if let Some(is_healthy) =
+                                tracker.observe_response(&req_url, &method_str, status_code)
+                            {
                                 unsafe {
                                     let _ = PostMessageW(
                                         Some(host_hwnd_ajax),
@@ -1075,38 +1211,75 @@ mod tests {
     }
 
     #[test]
-    fn ajax_tracker_detects_same_origin_api_502_504_and_recovers_on_200() {
+    fn ajax_tracker_isolates_per_endpoint_and_handles_ci4_cache_busters() {
         let mut tracker = AjaxHealthTracker::default();
         tracker.reset_for_url("http://192.168.1.10:8080/display/antrian");
 
         // Aset statis & domain pihak ketiga diabaikan
         assert_eq!(
-            tracker.observe_response("http://192.168.1.10:8080/assets/logo.png", 502),
+            tracker.observe_response("http://192.168.1.10:8080/assets/logo.png", "GET", 502),
             None
         );
         assert_eq!(
-            tracker.observe_response("https://fonts.example.com/api", 502),
+            tracker.observe_response("https://fonts.example.com/api", "GET", 502),
             None
         );
 
-        // 1x blip belum memicu alert; 2x gagal beruntun langsung melapor degraded (Some(false))
+        // Skenario CI4/SIMRS: /api/nomor gagal 502 diselingi /api/jam 200 OK + cache-buster ?_=...
+        // 1. /api/nomor?_=<ts1> -> 502 (gagal ke-1)
         assert_eq!(
-            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 502),
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor?poli=1&_=1001", "GET", 502),
             None
         );
+        // 2. /api/jam -> 200 OK (TIDAK boleh me-reset counter /api/nomor!)
         assert_eq!(
-            tracker.observe_response("http://192.168.1.10:8080/api/panggilan", 504),
+            tracker.observe_response("http://192.168.1.10:8080/api/jam", "GET", 200),
+            None
+        );
+        // 3. /api/nomor?_=<ts2> -> 502 (gagal ke-2 pada endpoint sama -> WAJIB langsung terdeteksi!)
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor?poli=1&_=1002", "GET", 502),
             Some(false)
         );
-        // Tetap degraded -> tidak spam
+        // 4. /api/jam -> 200 OK (TIDAK boleh menganggap sistem pulih selama /api/nomor masih gagal!)
         assert_eq!(
-            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 500),
+            tracker.observe_response("http://192.168.1.10:8080/api/jam", "GET", 200),
             None
         );
-        // Begitu API kembali 200 OK -> langsung pulih (Some(true))!
+        assert!(tracker.reported_degraded);
+        let (probe_urls, has_unprobeable) = tracker.degraded_probe_info();
+        assert_eq!(probe_urls.len(), 1);
+        assert!(probe_urls[0].contains("/api/nomor"));
+        assert!(!has_unprobeable);
+
+        // 5. Endpoint POST CI4 di path yang SAMA atau berbeda tetap terisolasi penuh dari GET
         assert_eq!(
-            tracker.observe_response("http://192.168.1.10:8080/api/nomor-antrian", 200),
+            tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 500),
+            None
+        );
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "GET", 200),
+            None
+        );
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 504),
+            None
+        );
+        let (_, has_unprobeable2) = tracker.degraded_probe_info();
+        assert!(has_unprobeable2);
+
+        // 6. /api/nomor pulih 200 OK, tapi POST /antrian/get_data masih degraded -> belum pulih total!
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/api/nomor?poli=1&_=1003", "GET", 200),
+            None
+        );
+        assert!(tracker.reported_degraded);
+
+        // 7. POST /antrian/get_data pulih 200 OK -> sekarang semua pulih -> Some(true)!
+        assert_eq!(
+            tracker.observe_response("http://192.168.1.10:8080/antrian/get_data", "POST", 200),
             Some(true)
         );
+        assert!(!tracker.reported_degraded);
     }
 }

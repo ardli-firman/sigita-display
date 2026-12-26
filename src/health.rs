@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::mem::{size_of, transmute};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -15,23 +16,32 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_HEALTH_UPDATE: u32 = 0x8000 + 35;
 
-/// Total batas waktu seluruh probe (multi-IP TCP connect + HTTP read) dikunci ketat <= 8 detik
-/// agar SIMRS yang agak lambat (3-6 dtk) tetap toleran, namun tidak pernah menggantung lama.
+/// Total batas waktu seluruh probe (termasuk DNS, multi-IP connect, dan seluruh fase WinHTTP)
+/// dikunci ketat <= 8 detik.
 const TOTAL_PROBE_BUDGET_MS: u64 = 8000;
 const PER_ADDR_CONNECT_CAP_MS: u64 = 2500;
+const MAX_INFLIGHT_DNS_LOOKUPS: usize = 4;
+
+static INFLIGHT_DNS_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthResult {
     Idle,
     Healthy,
+    /// Server HTTPS tidak dapat diverifikasi status HTTP / sertifikatnya (mis. WinHTTP gagal dimuat).
+    /// TIDAK boleh dianggap `Healthy` untuk menyetujui safe reload!
+    Unverified(String),
     Unhealthy(String),
 }
 
 struct SharedHealthState {
     target_urls: Vec<String>,
+    extra_probe_urls: Vec<String>,
     interval_secs: u32,
     allow_insecure_https: bool,
-    immediate_probe: bool,
+    immediate_probe_seq: Option<u64>,
+    next_manual_seq: u64,
+    last_manual_probe: Option<(u64, HealthResult)>,
     stop: bool,
     generation: u64,
     last_result: HealthResult,
@@ -40,9 +50,8 @@ struct SharedHealthState {
 
 /// Background HTTP/HTTPS Health Monitor ringan untuk Modern Engine.
 /// - 100% di background thread (nol network I/O di Win32 UI thread).
-/// - Memantau URL utama DAN opsional `health_check_url` (endpoint data/API SIMRS) saat `Active`
+/// - Memantau URL utama DAN opsional `health_check_url` (serta URL AJAX GET bermasalah saat Safe Reload)
 ///   tanpa pernah menutup/mengganti halaman web yang sudah tampil di TV.
-/// - Butuh 2x gagal berturut-turut saat polling rutin (atau 1x saat `request_immediate_probe()` manual).
 pub struct HealthMonitor {
     shared: Arc<(Mutex<SharedHealthState>, Condvar)>,
 }
@@ -53,9 +62,12 @@ impl HealthMonitor {
         let shared = Arc::new((
             Mutex::new(SharedHealthState {
                 target_urls: Vec::new(),
+                extra_probe_urls: Vec::new(),
                 interval_secs: 10,
                 allow_insecure_https: false,
-                immediate_probe: false,
+                immediate_probe_seq: None,
+                next_manual_seq: 1,
+                last_manual_probe: None,
                 stop: false,
                 generation: 0,
                 last_result: HealthResult::Idle,
@@ -70,18 +82,25 @@ impl HealthMonitor {
             .spawn(move || {
                 let (ref lock, ref cvar) = *worker_shared;
                 loop {
-                    let (urls, interval_secs, allow_insecure, is_immediate, gen_before, should_stop) = {
+                    let (mut urls, interval_secs, allow_insecure, manual_seq_opt, gen_before, should_stop) = {
                         let mut st = lock.lock().unwrap();
                         while st.target_urls.is_empty() && !st.stop {
                             st = cvar.wait(st).unwrap();
                         }
-                        let imm = st.immediate_probe;
-                        st.immediate_probe = false;
+                        let m_seq = st.immediate_probe_seq.take();
+                        let mut combined = st.target_urls.clone();
+                        if m_seq.is_some() {
+                            for extra in st.extra_probe_urls.drain(..) {
+                                if !combined.contains(&extra) {
+                                    combined.push(extra);
+                                }
+                            }
+                        }
                         (
-                            st.target_urls.clone(),
+                            combined,
                             st.interval_secs.clamp(5, 60),
                             st.allow_insecure_https,
-                            imm,
+                            m_seq,
                             st.generation,
                             st.stop,
                         )
@@ -92,52 +111,85 @@ impl HealthMonitor {
                     }
 
                     // Untuk polling rutin, tunggu satu interval sebelum probe agar tidak menggandakan request
-                    // saat WebView2 baru selesai memuat; untuk probe manual (`request_immediate_probe`), langsung cek!
-                    let mut triggered_manual = is_immediate;
-                    if !is_immediate {
+                    // saat WebView2 baru selesai memuat; untuk probe manual (`manual_seq_opt`), langsung cek!
+                    let mut active_manual_seq = manual_seq_opt;
+                    if active_manual_seq.is_none() {
                         let mut st = lock.lock().unwrap();
-                        if !st.stop && st.generation == gen_before && !st.immediate_probe {
+                        if !st.stop
+                            && st.generation == gen_before
+                            && st.immediate_probe_seq.is_none()
+                        {
                             let (guard, _) = cvar
                                 .wait_timeout(st, Duration::from_secs(interval_secs as u64))
                                 .unwrap();
                             st = guard;
                         }
-                        if st.immediate_probe {
-                            st.immediate_probe = false;
-                            triggered_manual = true;
-                        }
+                        // PENTING: cek stop/generation SEBELUM mengonsumsi immediate_probe_seq & extra_probe_urls
+                        // agar permintaan manual tidak pernah terbuang diam-diam saat target berubah!
                         if st.stop || st.generation != gen_before || st.target_urls.is_empty() {
                             continue;
+                        }
+                        if let Some(seq) = st.immediate_probe_seq.take() {
+                            active_manual_seq = Some(seq);
+                            for extra in st.extra_probe_urls.drain(..) {
+                                if !urls.contains(&extra) {
+                                    urls.push(extra);
+                                }
+                            }
                         }
                     }
 
                     if !urls.is_empty() {
                         let probe_res = check_targets_health(&urls, allow_insecure);
-                        let notify = {
+                        let (notify, notify_seq) = {
                             let mut st = lock.lock().unwrap();
                             if st.stop || st.generation != gen_before {
-                                false
-                            } else {
-                                let prev = st.last_result.clone();
+                                (false, 0u64)
+                            } else if let Some(seq) = active_manual_seq {
+                                st.last_manual_probe = Some((seq, probe_res.clone()));
                                 match probe_res {
                                     HealthResult::Healthy | HealthResult::Idle => {
                                         st.consecutive_failures = 0;
                                         st.last_result = HealthResult::Healthy;
-                                        triggered_manual || prev != HealthResult::Healthy
+                                    }
+                                    HealthResult::Unverified(reason) => {
+                                        st.last_result = HealthResult::Unverified(reason);
                                     }
                                     HealthResult::Unhealthy(reason) => {
                                         st.consecutive_failures =
                                             st.consecutive_failures.saturating_add(1);
-                                        if triggered_manual || st.consecutive_failures >= 2 {
+                                        st.last_result = HealthResult::Unhealthy(reason);
+                                    }
+                                }
+                                (true, seq)
+                            } else {
+                                let prev = st.last_result.clone();
+                                let changed = match probe_res {
+                                    HealthResult::Healthy | HealthResult::Idle => {
+                                        st.consecutive_failures = 0;
+                                        st.last_result = HealthResult::Healthy;
+                                        prev != HealthResult::Healthy
+                                    }
+                                    HealthResult::Unverified(reason) => {
+                                        let next = HealthResult::Unverified(reason);
+                                        let c = prev != next;
+                                        st.last_result = next;
+                                        c
+                                    }
+                                    HealthResult::Unhealthy(reason) => {
+                                        st.consecutive_failures =
+                                            st.consecutive_failures.saturating_add(1);
+                                        if st.consecutive_failures >= 2 {
                                             let next = HealthResult::Unhealthy(reason);
-                                            let changed = prev != next;
+                                            let c = prev != next;
                                             st.last_result = next;
-                                            triggered_manual || changed
+                                            c
                                         } else {
                                             false
                                         }
                                     }
-                                }
+                                };
+                                (changed, 0u64)
                             }
                         };
 
@@ -146,7 +198,7 @@ impl HealthMonitor {
                                 let _ = PostMessageW(
                                     Some(HWND(raw_hwnd as *mut c_void)),
                                     WM_APP_HEALTH_UPDATE,
-                                    WPARAM(0),
+                                    WPARAM(notify_seq as usize),
                                     LPARAM(0),
                                 );
                             }
@@ -174,9 +226,11 @@ impl HealthMonitor {
             return;
         }
         st.target_urls = urls.clone();
+        st.extra_probe_urls.clear();
         st.interval_secs = norm_interval;
         st.allow_insecure_https = allow_insecure_https;
-        st.immediate_probe = false;
+        st.immediate_probe_seq = None;
+        st.last_manual_probe = None;
         st.generation = st.generation.wrapping_add(1);
         st.consecutive_failures = 0;
         st.last_result = if urls.is_empty() {
@@ -187,16 +241,31 @@ impl HealthMonitor {
         cvar.notify_all();
     }
 
-    /// Memicu probe jaringan instan di background thread (dipakai tombol "Muat Ulang" saat server terganggu
-    /// agar halaman antrian terakhir di TV tidak dihapus bila server ternyata masih 500/502/504).
-    pub fn request_immediate_probe(&self) {
+    /// Memicu probe jaringan instan di background thread (termasuk endpoint `GET` AJAX yang
+    /// sedang bermasalah) dan mengembalikan `probe_seq` unik untuk korelasi Safe Reload.
+    pub fn request_immediate_probe_with_extra(&self, extra_urls: Vec<String>) -> Option<u64> {
         let (ref lock, ref cvar) = *self.shared;
         let mut st = lock.lock().unwrap();
         if st.target_urls.is_empty() || st.stop {
-            return;
+            return None;
         }
-        st.immediate_probe = true;
+        let seq = st.next_manual_seq;
+        st.next_manual_seq = st.next_manual_seq.wrapping_add(1).max(1);
+        st.extra_probe_urls = extra_urls;
+        st.immediate_probe_seq = Some(seq);
         cvar.notify_all();
+        Some(seq)
+    }
+
+    pub fn take_manual_probe_result(&self, expected_seq: u64) -> Option<HealthResult> {
+        let (ref lock, _) = *self.shared;
+        let mut st = lock.lock().unwrap();
+        if let Some((seq, _)) = st.last_manual_probe {
+            if seq == expected_seq {
+                return st.last_manual_probe.take().map(|(_, res)| res);
+            }
+        }
+        None
     }
 
     pub fn current_result(&self) -> HealthResult {
@@ -209,6 +278,7 @@ impl HealthMonitor {
         let mut st = lock.lock().unwrap();
         st.stop = true;
         st.target_urls.clear();
+        st.extra_probe_urls.clear();
         cvar.notify_all();
     }
 }
@@ -221,13 +291,23 @@ impl Drop for HealthMonitor {
 
 pub fn check_targets_health(urls: &[String], allow_insecure_https: bool) -> HealthResult {
     let total_deadline = Instant::now() + Duration::from_millis(TOTAL_PROBE_BUDGET_MS);
+    let mut unverified_reason: Option<String> = None;
     for url in urls {
-        let res = check_url_health_inner(url, allow_insecure_https, total_deadline);
-        if matches!(res, HealthResult::Unhealthy(_)) {
-            return res;
+        match check_url_health_inner(url, allow_insecure_https, total_deadline) {
+            HealthResult::Unhealthy(r) => return HealthResult::Unhealthy(r),
+            HealthResult::Unverified(r) => {
+                if unverified_reason.is_none() {
+                    unverified_reason = Some(r);
+                }
+            }
+            HealthResult::Healthy | HealthResult::Idle => {}
         }
     }
-    HealthResult::Healthy
+    if let Some(r) = unverified_reason {
+        HealthResult::Unverified(r)
+    } else {
+        HealthResult::Healthy
+    }
 }
 
 #[cfg(test)]
@@ -268,7 +348,14 @@ fn check_url_health_inner(
         ) {
             return res;
         }
-        return check_tcp_only(host, port, deadline);
+        // Fallback TCP saja TIDAK boleh mengembalikan Healthy karena sertifikat & status HTTPS tidak terverifikasi!
+        return match connect_tcp(host, port, deadline) {
+            Ok(_) => HealthResult::Unverified(
+                "Port HTTPS terbuka, namun sertifikat & status HTTP tidak dapat diverifikasi (WinHTTP tidak tersedia)"
+                    .to_string(),
+            ),
+            Err(reason) => HealthResult::Unhealthy(reason),
+        };
     }
 
     check_http_via_tcp(host, port, &request_path(&parsed), deadline)
@@ -281,14 +368,83 @@ fn request_path(parsed: &Url) -> String {
     }
 }
 
-fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
-    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
-        Ok(iter) => iter.collect(),
-        Err(_) => return Err("Alamat server tidak dapat dijangkau".to_string()),
-    };
-    if addrs.is_empty() {
-        return Err("Alamat server tidak ditemukan".to_string());
+/// Membagi sisa budget waktu ke 4 fase WinHTTP (resolve, connect, send, receive) sehingga
+/// TOTAL akumulasi seluruh fase dijamin `<= rem_ms` (tidak pernah melampaui budget 8 detik).
+pub fn split_winhttp_timeouts(rem_ms: i32) -> Option<(i32, i32, i32, i32)> {
+    if rem_ms < 400 {
+        return None;
     }
+    let resolve = ((rem_ms as i64 * 20) / 100).clamp(100, 1500) as i32;
+    let connect = ((rem_ms as i64 * 25) / 100).clamp(100, 2000) as i32;
+    let send = ((rem_ms as i64 * 15) / 100).clamp(100, 1000) as i32;
+    let recv = (rem_ms - resolve - connect - send).max(100);
+    // Pastikan total tidak pernah melebihi rem_ms
+    let total = resolve + connect + send + recv;
+    let adj_recv = if total > rem_ms {
+        (recv - (total - rem_ms)).max(50)
+    } else {
+        recv
+    };
+    Some((resolve, connect, send, adj_recv))
+}
+
+/// Resolusi DNS berbatas waktu (fast-path nol-thread untuk alamat IP LAN seperti `192.168.x.x`).
+fn resolve_socket_addrs_with_timeout(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, String> {
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("Waktu resolusi alamat server habis (Timeout)".to_string());
+    }
+
+    // Batasi jumlah thread DNS in-flight (<= MAX_INFLIGHT_DNS_LOOKUPS) agar DNS blackholed
+    // pada operasional kiosk 24/7 tidak pernah menimbulkan thread leak tak terbatas!
+    let prev = INFLIGHT_DNS_LOOKUPS.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_INFLIGHT_DNS_LOOKUPS {
+        INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        return Err("Resolusi DNS sedang padat / timeout berulang".to_string());
+    }
+
+    struct DnsSlotGuard;
+    impl Drop for DnsSlotGuard {
+        fn drop(&mut self) {
+            INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let dns_budget = rem.min(Duration::from_millis(PER_ADDR_CONNECT_CAP_MS));
+    let host_owned = trimmed.to_string();
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = thread::Builder::new()
+        .name("sigita-dns".to_string())
+        .spawn(move || {
+            let _guard = DnsSlotGuard;
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        });
+    if spawn_res.is_err() {
+        INFLIGHT_DNS_LOOKUPS.fetch_sub(1, Ordering::AcqRel);
+        return Err("Gagal memulai resolusi DNS server".to_string());
+    }
+
+    match rx.recv_timeout(dns_budget) {
+        Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(_) => Err("Alamat server tidak ditemukan".to_string()),
+        Err(_) => Err("Waktu resolusi DNS server habis (Timeout)".to_string()),
+    }
+}
+
+fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    let addrs = resolve_socket_addrs_with_timeout(host, port, deadline)?;
     for addr in addrs {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -300,13 +456,6 @@ fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, St
         }
     }
     Err("Server antrian tidak merespons".to_string())
-}
-
-fn check_tcp_only(host: &str, port: u16, deadline: Instant) -> HealthResult {
-    match connect_tcp(host, port, deadline) {
-        Ok(_) => HealthResult::Healthy,
-        Err(reason) => HealthResult::Unhealthy(reason),
-    }
 }
 
 fn check_http_via_tcp(host: &str, port: u16, path: &str, deadline: Instant) -> HealthResult {
@@ -416,6 +565,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 /// Probe HTTPS status code via `winhttp.dll` (load dinamis + RAII FreeLibrary).
 /// Validasi sertifikat HTTPS AKTIF secara default (selaras dengan WebView2/Windows trust store).
+/// Seluruh 4 fase timeout WinHTTP dibatasi ketat sehingga total akumulasi <= sisa budget `deadline`.
 fn check_https_via_winhttp(
     host: &str,
     port: u16,
@@ -424,11 +574,12 @@ fn check_https_via_winhttp(
     deadline: Instant,
 ) -> Option<HealthResult> {
     let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
-    if rem_ms <= 0 {
+    let Some((resolve_ms, connect_ms, send_ms, recv_ms)) = split_winhttp_timeouts(rem_ms) else {
         return Some(HealthResult::Unhealthy(
             "Waktu respons server habis (Timeout)".to_string(),
         ));
-    }
+    };
+
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_OPTION_SECURE_PROTOCOLS: u32 = 84;
@@ -495,9 +646,7 @@ fn check_https_via_winhttp(
         if h_session.is_null() {
             return None;
         }
-        let step_ms = rem_ms.min(2500).max(200);
-        let recv_ms = rem_ms.min(5000).max(200);
-        let _ = f_timeouts(h_session, step_ms, step_ms, step_ms, recv_ms);
+        let _ = f_timeouts(h_session, resolve_ms, connect_ms, send_ms, recv_ms);
         let protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
         if f_set_opt(
             h_session,
@@ -662,5 +811,19 @@ mod tests {
         let _ = h1.join();
         let _ = h2.join();
         assert!(matches!(res, HealthResult::Unhealthy(_)));
+    }
+
+    #[test]
+    fn winhttp_phase_timeouts_never_exceed_remaining_budget() {
+        assert!(split_winhttp_timeouts(300).is_none());
+        for rem in [400, 1000, 3000, 6000, 8000] {
+            let (r, c, s, rv) = split_winhttp_timeouts(rem).unwrap();
+            assert!(r > 0 && c > 0 && s > 0 && rv > 0);
+            assert!(
+                r + c + s + rv <= rem,
+                "Akumulasi fase WinHTTP ({}) melebihi budget {rem}ms",
+                r + c + s + rv
+            );
+        }
     }
 }

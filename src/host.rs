@@ -101,6 +101,24 @@ pub fn should_probe_before_reload(
     state == DisplayStateKind::Active && display_visible && server_degraded
 }
 
+/// Menentukan apakah hasil probe Safe Reload boleh melanjutkan navigasi ulang halaman TV:
+/// - `HealthResult::Unverified` atau `Unhealthy` TIDAK boleh menyetujui reload!
+/// - Jika ada endpoint AJAX non-GET (mis. `POST` CI4/PHP) yang masih bermasalah dan tidak ada
+///   `health_check_url` terkonfigurasi, reload ditahan agar tampilan terakhir di TV tetap utuh.
+pub fn can_approve_safe_reload(
+    probe_result: &HealthResult,
+    has_unprobeable_ajax_degraded: bool,
+    has_health_check_url: bool,
+) -> bool {
+    if !matches!(probe_result, HealthResult::Healthy) {
+        return false;
+    }
+    if has_unprobeable_ajax_degraded && !has_health_check_url {
+        return false;
+    }
+    true
+}
+
 /// Menolak permintaan Preview yang tertunda dari dialog konfirmasi lama apabila Pintasan Darurat
 /// (`Ctrl+Alt+Shift+S` / `H`) baru saja diaktifkan sejak dialog dibuka.
 pub fn is_preview_request_stale(
@@ -143,7 +161,7 @@ struct HostState {
     connecting_since: Option<Instant>,
     server_degraded_reason: Option<String>,
     ajax_degraded_reason: Option<String>,
-    pending_safe_reload: bool,
+    pending_safe_reload_seq: Option<u64>,
     webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
@@ -371,7 +389,7 @@ impl HostState {
         } else {
             self.server_degraded_reason = None;
             self.ajax_degraded_reason = None;
-            self.pending_safe_reload = false;
+            self.pending_safe_reload_seq = None;
             self.health.set_targets(Vec::new(), 10, false);
         }
 
@@ -421,39 +439,84 @@ impl HostState {
         }
     }
 
-    fn handle_health_update(&mut self) {
+    fn has_valid_health_check_url(&self) -> bool {
+        self.config
+            .health_check_url
+            .as_deref()
+            .and_then(|s| normalize_optional_url(s).ok().flatten())
+            .is_some()
+    }
+
+    fn handle_health_update(&mut self, probe_seq: u64) {
         if self.shutting_down || self.status.state != DisplayStateKind::Active {
-            self.pending_safe_reload = false;
+            self.pending_safe_reload_seq = None;
             return;
         }
-        match self.health.current_result() {
+
+        // Bedakan ketat antara probe manual (probe_seq > 0 yang mencakup endpoint AJAX GET bermasalah)
+        // vs probe rutin (probe_seq == 0 yang hanya mem-probe target_urls)!
+        // Probe rutin TIDAK BOLEH menyetujui pending_safe_reload_seq!
+        let is_matching_manual = probe_seq != 0 && self.pending_safe_reload_seq == Some(probe_seq);
+        let result = if probe_seq != 0 {
+            match self.health.take_manual_probe_result(probe_seq) {
+                Some(r) => r,
+                None => self.health.current_result(),
+            }
+        } else {
+            self.health.current_result()
+        };
+
+        match &result {
             HealthResult::Unhealthy(reason) => {
-                if self.pending_safe_reload {
-                    self.pending_safe_reload = false;
+                if is_matching_manual {
+                    self.pending_safe_reload_seq = None;
                     tracing::warn!(
-                        "Probe Muat Ulang mendapati server masih terganggu ({reason}); tampilan antrian terakhir di TV tetap dipertahankan!"
+                        "Probe Muat Ulang #{probe_seq} mendapati server/endpoint antrian masih terganggu ({reason}); tampilan antrian terakhir di TV tetap dipertahankan!"
                     );
                 } else {
                     tracing::warn!(
                         "Background health check mendeteksi gangguan server SIMRS saat tampilan Active: {reason}. Web antrian tetap dipertahankan di layar kedua; alert persisten ditampilkan di layar utama."
                     );
                 }
-                self.server_degraded_reason = Some(reason);
+                self.server_degraded_reason = Some(reason.clone());
+                self.sync_primary_alert();
+            }
+            HealthResult::Unverified(reason) => {
+                if is_matching_manual {
+                    self.pending_safe_reload_seq = None;
+                    tracing::warn!(
+                        "Probe Muat Ulang #{probe_seq} tidak dapat memverifikasi HTTPS ({reason}); reload ditahan agar tampilan terakhir di TV tetap aman."
+                    );
+                } else {
+                    tracing::warn!("Health check HTTPS tidak terverifikasi: {reason}");
+                }
+                // Jangan menghapus ajax_degraded_reason / server_degraded_reason pada status Unverified
                 self.sync_primary_alert();
             }
             HealthResult::Healthy | HealthResult::Idle => {
-                let do_reload = self.pending_safe_reload;
-                self.pending_safe_reload = false;
-                if self.server_degraded_reason.is_some() || do_reload {
+                if self.server_degraded_reason.is_some() {
                     tracing::info!(
-                        "Server SIMRS terkonfirmasi sehat (200 OK){}.",
-                        if do_reload { "; memuat ulang halaman antrian sekarang" } else { "; menyembunyikan alert layar utama" }
+                        "Server SIMRS terkonfirmasi sehat (200 OK); membersihkan gangguan server utama."
                     );
                 }
                 self.server_degraded_reason = None;
-                if do_reload {
-                    self.ajax_degraded_reason = None;
-                    self.sync_display_and_status(true);
+
+                if is_matching_manual {
+                    self.pending_safe_reload_seq = None;
+                    let (_, has_unprobeable_ajax) = self.display.degraded_ajax_probe_info();
+                    let has_hc_url = self.has_valid_health_check_url();
+                    if can_approve_safe_reload(&result, has_unprobeable_ajax, has_hc_url) {
+                        tracing::info!(
+                            "Probe Muat Ulang #{probe_seq}: seluruh endpoint antrian terkonfirmasi sehat (200 OK); memuat ulang halaman antrian sekarang."
+                        );
+                        self.ajax_degraded_reason = None;
+                        self.sync_display_and_status(true);
+                    } else {
+                        tracing::warn!(
+                            "Endpoint AJAX POST antrian masih bermasalah; reload ditahan agar tampilan terakhir di TV tidak hilang."
+                        );
+                        self.sync_primary_alert();
+                    }
                 } else {
                     self.sync_primary_alert();
                 }
@@ -470,24 +533,39 @@ impl HostState {
             return;
         }
 
-        // Bila TV sedang menampilkan halaman antrian terakhir saat server terganggu (500/502/504 atau AJAX gagal),
-        // cek kesehatan server dulu di background sebelum navigasi agar tampilan TV tidak hilang bila server masih down!
+        // Bila TV sedang menampilkan halaman antrian terakhir saat server/AJAX terganggu,
+        // cek kesehatan URL utama + health_check_url + seluruh endpoint AJAX GET yang bermasalah dulu!
         if should_probe_before_reload(
             self.status.state,
             self.display.is_visible(),
             self.is_server_degraded(),
         ) {
+            let (failing_get_urls, has_unprobeable_ajax) = self.display.degraded_ajax_probe_info();
+            let has_hc_url = self.has_valid_health_check_url();
+            if self.ajax_degraded_reason.is_some()
+                && has_unprobeable_ajax
+                && !has_hc_url
+                && failing_get_urls.is_empty()
+            {
+                tracing::warn!(
+                    "Tombol Muat Ulang ditekan sementara endpoint AJAX POST antrian masih bermasalah (tanpa health_check_url valid); tampilan terakhir di TV dipertahankan sampai API pulih."
+                );
+                self.sync_primary_alert();
+                return;
+            }
             tracing::info!(
-                "Tombol Muat Ulang ditekan saat server terganggu: mengecek kesehatan server dulu sebelum reload agar tampilan terakhir di TV tetap aman."
+                "Tombol Muat Ulang ditekan saat server/AJAX terganggu: mengecek kesehatan server & {} endpoint AJAX bermasalah dulu sebelum reload.",
+                failing_get_urls.len()
             );
-            self.pending_safe_reload = true;
-            self.health.request_immediate_probe();
+            self.pending_safe_reload_seq = self
+                .health
+                .request_immediate_probe_with_extra(failing_get_urls);
             return;
         }
 
         self.server_degraded_reason = None;
         self.ajax_degraded_reason = None;
-        self.pending_safe_reload = false;
+        self.pending_safe_reload_seq = None;
         self.is_reconnecting = false;
         self.cancel_reconnect_timer();
         // Gunakan sync_display_and_status(true) agar state kembali ke Connecting,
@@ -1143,7 +1221,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         connecting_since: None,
         server_degraded_reason: None,
         ajax_degraded_reason: None,
-        pending_safe_reload: false,
+        pending_safe_reload_seq: None,
         webview_recovery_attempts: 0,
         tray,
         display,
@@ -1295,7 +1373,7 @@ unsafe extern "system" fn host_wnd_proc(
                 LRESULT(0)
             }
             WM_APP_HEALTH_UPDATE => {
-                state.handle_health_update();
+                state.handle_health_update(wparam.0 as u64);
                 LRESULT(0)
             }
             WM_ALERT_PRIMARY_ACTION => {
@@ -1473,6 +1551,21 @@ mod tests {
         assert!(!should_probe_before_reload(DisplayStateKind::Active, true, false));
         assert!(!should_probe_before_reload(DisplayStateKind::Reconnecting, true, true));
         assert!(!should_probe_before_reload(DisplayStateKind::Active, false, true));
+
+        // Safe reload TIDAK boleh disetujui oleh Unverified/Unhealthy atau saat POST AJAX masih degraded tanpa health_check_url
+        assert!(can_approve_safe_reload(&HealthResult::Healthy, false, false));
+        assert!(!can_approve_safe_reload(
+            &HealthResult::Unverified("WinHTTP unavailable".to_string()),
+            false,
+            false
+        ));
+        assert!(!can_approve_safe_reload(
+            &HealthResult::Unhealthy("502".to_string()),
+            false,
+            false
+        ));
+        assert!(!can_approve_safe_reload(&HealthResult::Healthy, true, false));
+        assert!(can_approve_safe_reload(&HealthResult::Healthy, true, true));
     }
 
     #[test]
