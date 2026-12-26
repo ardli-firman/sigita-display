@@ -4,6 +4,7 @@ mod autostart;
 mod browser;
 mod config;
 mod health;
+mod logger;
 mod monitor;
 mod overlay;
 mod settings_wnd;
@@ -270,6 +271,12 @@ impl LegacyHost {
         if force_restart_browser || url_changed || !running {
             self.cancel_reconnect();
             self.backdrop.hide();
+            logger::info(&format!(
+                "Meluncurkan browser ke '{}' di {} (always_on_top={})",
+                valid_url,
+                monitor.short_label(),
+                self.config.always_on_top
+            ));
             match self.browser.launch(
                 &browser_exe,
                 &valid_url,
@@ -359,6 +366,9 @@ impl LegacyHost {
     /// matikan `display_enabled` secara persisten agar watchdog 2,5 detik tidak membukanya lagi,
     /// lalu buka jendela Pengaturan.
     fn trigger_emergency_hide(&mut self) {
+        logger::warn(&format!(
+            "Pintasan darurat ({EMERGENCY_HOTKEY_LABEL}) ditekan! Menyembunyikan display & membuka Pengaturan."
+        ));
         apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
         let _ = self.config.save();
         self.sync_display(false, false);
@@ -471,6 +481,13 @@ fn main() {
     };
 
     let config = AppConfig::load();
+    logger::info(&format!(
+        "Memulai Sigita Display Legacy v{} (autostart={}, always_on_top={}, url='{}')",
+        config::APP_VERSION,
+        is_autostart,
+        config.always_on_top,
+        config.queue_url
+    ));
     let _ = autostart::register_installed_app();
     let _ = autostart::set_autostart(config.auto_start);
 
@@ -662,6 +679,10 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_SETTINGS_APPLIED => {
                 host.config = AppConfig::load();
+                logger::info(&format!(
+                    "Pengaturan diterapkan: url='{}', display_enabled={}, always_on_top={}",
+                    host.config.queue_url, host.config.display_enabled, host.config.always_on_top
+                ));
                 host.sync_display(true, true);
                 0
             }

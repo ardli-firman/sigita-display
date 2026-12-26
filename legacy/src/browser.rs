@@ -23,8 +23,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-    GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::autostart::to_wide_null;
@@ -513,6 +514,18 @@ fn pin_hwnd_no_activate(hwnd: HWND, monitor: &MonitorInfo, always_on_top: bool) 
 
         if !style_changed && !ex_changed && !z_changed && !rect_changed && !is_minimized && is_visible
         {
+            if always_on_top {
+                // Tegaskan ulang posisi HWND_TOPMOST tanpa mencuri fokus agar Taskbar/popup tidak menimpa
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             return;
         }
 

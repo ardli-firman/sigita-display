@@ -4,6 +4,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
+        scroll::ScrollableElement as _,
         switch::Switch,
         ActiveTheme as _, Sizable as _, StyledExt as _,
     },
@@ -49,6 +50,7 @@ struct SettingsView {
     monitors: Vec<MonitorInfo>,
     status: RuntimeStatus,
     url_input: Entity<InputState>,
+    log_preview: String,
     feedback: Option<(bool, String)>, // (is_error, message)
     confirm_uninstall: bool,
 }
@@ -72,12 +74,14 @@ impl SettingsView {
 
         let monitors = enumerate_monitors();
         let status = fetch_live_status();
+        let log_preview = app_info::read_recent_host_logs(50);
 
         Self {
             config,
             monitors,
             status,
             url_input,
+            log_preview,
             feedback: None,
             confirm_uninstall: false,
         }
@@ -87,10 +91,40 @@ impl SettingsView {
         self.monitors = enumerate_monitors();
         self.status = fetch_live_status();
         self.config.display_enabled = self.status.display_enabled;
+        self.log_preview = app_info::read_recent_host_logs(50);
         self.feedback = Some((
             false,
             format!("{} layar terdeteksi & status diperbarui.", self.monitors.len()),
         ));
+        cx.notify();
+    }
+
+    fn refresh_logs(&mut self, cx: &mut Context<Self>) {
+        self.log_preview = app_info::read_recent_host_logs(60);
+        cx.notify();
+    }
+
+    fn open_logs_folder(&mut self, cx: &mut Context<Self>) {
+        let _ = app_info::ensure_app_dirs();
+        let dir = app_info::logs_dir();
+        let _ = Command::new("explorer.exe").arg(&dir).spawn();
+        self.feedback = Some((
+            false,
+            format!("Membuka folder log: {}", dir.display()),
+        ));
+        cx.notify();
+    }
+
+    fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        match app_info::clear_host_logs() {
+            Ok(()) => {
+                self.log_preview = "Log dibersihkan.".to_string();
+                self.feedback = Some((false, "Log debug berhasil dibersihkan.".to_string()));
+            }
+            Err(e) => {
+                self.feedback = Some((true, format!("Gagal membersihkan log: {e}")));
+            }
+        }
         cx.notify();
     }
 
@@ -125,12 +159,14 @@ impl SettingsView {
         match instance::send_command(&IpcCommand::ApplyConfig) {
             Ok(_) => {
                 self.status = fetch_live_status();
+                self.log_preview = app_info::read_recent_host_logs(50);
                 self.feedback = Some((
                     false,
                     "Pengaturan berhasil disimpan dan diterapkan ke layar antrian.".to_string(),
                 ));
             }
             Err(_) => {
+                self.log_preview = app_info::read_recent_host_logs(50);
                 self.feedback = Some((
                     false,
                     "Pengaturan tersimpan. Jalankan Sigita Display untuk menampilkan antrian."
@@ -168,8 +204,8 @@ impl SettingsView {
     fn toggle_preview_primary(&mut self, cx: &mut Context<Self>) {
         let next = !self.status.preview_on_primary;
         if next {
-            // Pastikan URL yang baru diketik di kolom input langsung tersimpan & diterapkan
-            // walau user belum sempat klik tombol "Simpan & Terapkan".
+            // Selalu simpan seluruh perubahan pengaturan saat ini (URL, Always on Top, dll.)
+            // dan kirim ApplyConfig dulu sebelum Preview diaktifkan, walau user belum klik Simpan!
             let raw_url = self.url_input.read(cx).value().to_string();
             let normalized_url = match normalize_and_validate_url(&raw_url) {
                 Ok(u) => u,
@@ -183,27 +219,27 @@ impl SettingsView {
                 }
             };
 
-            let needs_save = self.config.queue_url != normalized_url
-                || !app_info::config_path().exists();
-            if needs_save {
-                self.config.queue_url = normalized_url;
-                if let Err(e) = self.config.save() {
-                    self.feedback = Some((true, format!("Gagal menyimpan URL untuk preview: {e}")));
-                    cx.notify();
-                    return;
-                }
-                let _ = autostart::set_autostart(self.config.auto_start);
-                let _ = instance::send_command(&IpcCommand::ApplyConfig);
+            self.config.queue_url = normalized_url;
+            if let Err(e) = self.config.save() {
+                self.feedback = Some((true, format!("Gagal menyimpan pengaturan untuk preview: {e}")));
+                cx.notify();
+                return;
             }
+            let _ = autostart::set_autostart(self.config.auto_start);
+            let _ = instance::send_command(&IpcCommand::ApplyConfig);
         }
 
         match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: next }) {
             Ok(_) => {
                 self.status = fetch_live_status();
+                self.log_preview = app_info::read_recent_host_logs(50);
                 self.feedback = Some((
                     false,
                     if next {
-                        "Mode Preview di Layar Utama AKTIF. Tekan Ctrl+Alt+Shift+S atau klik Tray untuk menutup.".to_string()
+                        format!(
+                            "Mode Preview di Layar Utama AKTIF (Always on Top: {}). Tekan Ctrl+Alt+Shift+S atau klik Tray untuk menutup.",
+                            if self.config.always_on_top { "ON" } else { "OFF" }
+                        )
                     } else {
                         "Mode Preview di Layar Utama dimatikan.".to_string()
                     },
@@ -942,6 +978,92 @@ impl Render for SettingsView {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    // --- Section 4: Log & Diagnostik (Debugging) ---
+                    .child(
+                        div()
+                            .w_full()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child("4. Log & Diagnostik (Debugging)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(format!(
+                                                        "File: {}",
+                                                        app_info::host_log_path().display()
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("btn-refresh-log")
+                                                    .small()
+                                                    .label("Refresh Log")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_logs(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-open-log-dir")
+                                                    .small()
+                                                    .label("Buka Folder")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.open_logs_folder(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("btn-clear-log")
+                                                    .small()
+                                                    .label("Bersihkan")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_logs(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(190.0))
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x020617))
+                                    .border_1()
+                                    .border_color(border)
+                                    .overflow_y_scrollbar()
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .text_color(rgb(0x94a3b8))
+                                    .child(self.log_preview.clone()),
+                            ),
                     )
                     // --- Inline Uninstall Confirmation Bar ---
                     .when(self.confirm_uninstall, |el| {

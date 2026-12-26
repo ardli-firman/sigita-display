@@ -49,6 +49,35 @@ pub fn logs_dir() -> PathBuf {
     local_data_dir().join("logs")
 }
 
+pub fn host_log_path() -> PathBuf {
+    logs_dir().join(format!("{APP_ID}-host.log"))
+}
+
+pub fn read_recent_host_logs(max_lines: usize) -> String {
+    let path = host_log_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return format!(
+            "Belum ada log di {}.\nLog akan terisi otomatis saat Host berjalan.",
+            path.display()
+        );
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return "Log masih kosong.".to_string();
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+pub fn clear_host_logs() -> std::io::Result<()> {
+    let path = host_log_path();
+    if path.exists() {
+        // Gunakan truncate (bukan remove_file) agar aman di Windows walau proses Host sedang membuka handle append
+        OpenOptions::new().write(true).truncate(true).open(&path)?;
+    }
+    Ok(())
+}
+
 pub fn status_path() -> PathBuf {
     local_data_dir().join("runtime_status.json")
 }

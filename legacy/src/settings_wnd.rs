@@ -55,6 +55,7 @@ const ID_BTN_SAVE: i32 = 1017;
 const ID_BTN_TRAY: i32 = 1018;
 const ID_BTN_UNINSTALL: i32 = 1019;
 const ID_BTN_CHECK_UPDATE: i32 = 1020;
+const ID_BTN_OPEN_LOG: i32 = 1021;
 
 struct SettingsDialogState {
     hwnd: HWND,
@@ -255,7 +256,8 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan Ctrl+Alt+Shift+S untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 532, 586, 32, 0, f_reg);
 
     // Bottom buttons
-    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 584, 140, 32, ID_BTN_UNINSTALL, f_reg);
+    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 584, 134, 32, ID_BTN_UNINSTALL, f_reg);
+    mk("BUTTON", "Buka Log", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 158, 584, 96, 32, ID_BTN_OPEN_LOG, f_reg);
     mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 584, 118, 32, ID_BTN_TRAY, f_reg);
     mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 584, 140, 32, ID_BTN_SAVE, f_bold);
 }
@@ -551,6 +553,16 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_CHECK_UPDATE => {
                     if host_hwnd != 0 {
                         PostMessageW(host_hwnd, WM_SETTINGS_CHECK_UPDATE, 0, 0);
+                    }
+                }
+                ID_BTN_OPEN_LOG => {
+                    let log_file = crate::logger::legacy_log_path();
+                    if log_file.exists() {
+                        let _ = std::process::Command::new("notepad.exe").arg(&log_file).spawn();
+                    } else {
+                        let dir = crate::logger::logs_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
                     }
                 }
                 _ => {}

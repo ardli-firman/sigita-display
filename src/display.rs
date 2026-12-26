@@ -27,9 +27,9 @@ use windows::Win32::System::Power::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     PostMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_SIZE,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
+    CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app_info;
@@ -451,23 +451,62 @@ impl DisplayWindow {
         }
     }
 
+    /// Mengecek apakah jendela display benar-benar memiliki flag `WS_EX_TOPMOST` di OS saat ini.
+    pub fn is_actually_topmost(&self) -> bool {
+        let ex = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) };
+        (ex & (WS_EX_TOPMOST.0 as isize)) != 0
+    }
+
+    /// Menegaskan ulang status `HWND_TOPMOST` secara berkala (tanpa mencuri fokus) agar
+    /// Taskbar atau jendela lain tidak menimpa display ketika `always_on_top = true`.
+    pub fn enforce_always_on_top(&self, always_on_top: bool) {
+        if !self.is_visible || !always_on_top {
+            return;
+        }
+        let had_topmost = self.is_actually_topmost();
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        if !had_topmost {
+            tracing::warn!(
+                "WS_EX_TOPMOST sempat lepas oleh OS; dipulihkan ulang (actual_topmost={}).",
+                self.is_actually_topmost()
+            );
+        }
+    }
+
     /// Menempelkan borderless window tepat ke koordinat monitor target (tanpa mencuri fokus layar utama).
     pub fn show_on_monitor(&mut self, monitor: &MonitorInfo, always_on_top: bool) {
         let was_always_on_top = self.always_on_top;
+        let actual_topmost_before = self.is_actually_topmost();
         let needs_move = self.last_target_monitor.as_ref() != Some(monitor)
             || was_always_on_top != always_on_top
+            || actual_topmost_before != always_on_top
             || !self.is_visible;
 
         self.last_target_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
 
-        // Catatan Win32: HWND_NOTOPMOST tidak mengubah z-order jika jendela sudah non-topmost,
-        // sehingga jendela Preview/Display bisa tertimbun di belakang jendela Pengaturan!
-        // Gunakan HWND_TOP (+ SWP_NOACTIVATE) saat non-topmost agar langsung terlihat tanpa mencuri fokus,
-        // dan lepas status topmost dulu jika sebelumnya always_on_top = true.
+        // Catatan Win32:
+        // 1. Tampilkan window dulu (SW_SHOWNOACTIVATE) sebelum SetWindowPos(HWND_TOPMOST)
+        //    agar Windows 10/11 menerapkan WS_EX_TOPMOST dengan konsisten.
+        // 2. HWND_NOTOPMOST tidak mengubah z-order jika jendela sudah non-topmost,
+        //    jadi lepas topmost dulu (bila sebelumnya topmost), lalu gunakan HWND_TOP (+ SWP_NOACTIVATE)
+        //    agar Preview/Display langsung naik terlihat tanpa mencuri fokus.
         if needs_move {
             unsafe {
-                if !always_on_top && was_always_on_top {
+                if !self.is_visible {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+                if !always_on_top && (was_always_on_top || actual_topmost_before) {
                     let _ = SetWindowPos(
                         self.hwnd,
                         Some(HWND_NOTOPMOST),
@@ -492,7 +531,6 @@ impl DisplayWindow {
                     monitor.rect.height(),
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
             self.is_visible = true;
             if let Some(ref ctrl) = self.controller {
@@ -501,6 +539,20 @@ impl DisplayWindow {
                 }
             }
             self.sync_bounds();
+
+            let actual_topmost_after = self.is_actually_topmost();
+            tracing::info!(
+                "Display ditempelkan ke {} [rect=({},{},{},{})] | always_on_top={} (WS_EX_TOPMOST={})",
+                monitor.short_label(),
+                monitor.rect.left,
+                monitor.rect.top,
+                monitor.rect.width(),
+                monitor.rect.height(),
+                always_on_top,
+                actual_topmost_after
+            );
+        } else if always_on_top {
+            self.enforce_always_on_top(true);
         }
     }
 

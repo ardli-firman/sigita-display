@@ -535,6 +535,14 @@ impl HostState {
 
     fn reload_config_and_apply(&mut self) {
         self.config = AppConfig::load();
+        tracing::info!(
+            "ApplyConfig: url='{}', mode={:?}, display_enabled={}, always_on_top={}, prevent_sleep={}",
+            self.config.queue_url,
+            self.config.monitor_mode,
+            self.config.display_enabled,
+            self.config.always_on_top,
+            self.config.prevent_sleep
+        );
         if let Err(e) = autostart::set_autostart(self.config.auto_start) {
             tracing::warn!("Gagal sinkronisasi auto-start HKCU: {e:#}");
         }
@@ -645,6 +653,12 @@ impl HostState {
                     let _ = resp_tx.send(IpcResponse::Ok);
                 }
                 IpcCommand::SetPreviewPrimary { enabled } => {
+                    tracing::info!(
+                        "IPC SetPreviewPrimary: enabled={}, always_on_top={}, url='{}'",
+                        enabled,
+                        self.config.always_on_top,
+                        self.config.queue_url
+                    );
                     self.preview_on_primary = enabled;
                     self.sync_display_and_status(false);
                     let _ = resp_tx.send(IpcResponse::Ok);
@@ -957,6 +971,9 @@ unsafe extern "system" fn host_wnd_proc(
                                 latest.len()
                             );
                             state.sync_display_and_status(false);
+                        } else if state.display.is_visible() && state.config.always_on_top {
+                            // Tegaskan ulang HWND_TOPMOST berkala tanpa mencuri fokus agar tidak tertutup Taskbar/popup
+                            state.display.enforce_always_on_top(true);
                         }
                     }
                     TIMER_RECONNECT => {
