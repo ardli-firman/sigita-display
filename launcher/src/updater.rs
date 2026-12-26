@@ -1070,20 +1070,170 @@ fn ready_ack_path() -> PathBuf {
     updates_dir().join("ready_ack.txt")
 }
 
-/// Membersihkan sisa file `.new` / `.bak` dari update sebelumnya pada startup normal.
-/// PENTING: TIDAK PERNAH menghapus `.bak` selama `pending_update.lock` aktif (transaksi update sedang berlangsung)!
+/// State machine file kunci transaksi update (`pending_update.lock`).
+/// Format: `STAGE|UPDATER_PID|TOKEN|TARGET_EXE|BAK_PATH`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStage {
+    Preparing,
+    Swapping,
+    WaitingAck,
+    RollbackRequired,
+}
+
+impl UpdateStage {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Preparing => "PREPARING",
+            Self::Swapping => "SWAPPING",
+            Self::WaitingAck => "WAITING_ACK",
+            Self::RollbackRequired => "ROLLBACK_REQUIRED",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "PREPARING" => Some(Self::Preparing),
+            "SWAPPING" => Some(Self::Swapping),
+            "WAITING_ACK" => Some(Self::WaitingAck),
+            "ROLLBACK_REQUIRED" => Some(Self::RollbackRequired),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateLockRecord {
+    pub stage: UpdateStage,
+    pub updater_pid: u32,
+    pub token: String,
+    pub target_exe: PathBuf,
+    pub bak_path: PathBuf,
+}
+
+impl UpdateLockRecord {
+    fn serialize(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}",
+            self.stage.as_str(),
+            self.updater_pid,
+            self.token,
+            self.target_exe.display(),
+            self.bak_path.display()
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        // Kompatibel mundur dengan format lama `ROLLBACK_REQUIRED|<bak_path>`
+        if let Some(bak) = trimmed.strip_prefix("ROLLBACK_REQUIRED|") {
+            if !bak.contains('|') {
+                return Some(Self {
+                    stage: UpdateStage::RollbackRequired,
+                    updater_pid: 0,
+                    token: String::new(),
+                    target_exe: PathBuf::new(),
+                    bak_path: PathBuf::from(bak.trim()),
+                });
+            }
+        }
+        let mut parts = trimmed.split('|');
+        let stage = UpdateStage::parse(parts.next()?)?;
+        let updater_pid = parts.next()?.parse::<u32>().ok()?;
+        let token = parts.next()?.to_string();
+        let target_exe = PathBuf::from(parts.next()?);
+        let bak_path = PathBuf::from(parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            stage,
+            updater_pid,
+            token,
+            target_exe,
+            bak_path,
+        })
+    }
+}
+
+/// Pemulihan otomatis state lock saat startup normal:
+/// - Jika updater PID masih hidup -> jangan sentuh apa pun (transaksi aktif).
+/// - Jika `PREPARING` dan PID sudah mati -> transaksi terputus SEBELUM swap; bersihkan `.new` & lock orphan agar updater tidak terkunci permanen!
+/// - Jika `SWAPPING` / `WAITING_ACK` dan PID sudah mati -> bila `.bak` ada, eskalasi menjadi `ROLLBACK_REQUIRED` (melindungi `.bak`); bila `.bak` tidak ada, bersihkan lock.
+/// - `.bak` TIDAK PERNAH dihapus oleh startup cleanup (hanya dihapus setelah update terkonfirmasi `Ready` atau pemulihan selesai).
 pub fn cleanup_stale_update_artifacts(current_exe: &Path) {
     cleanup_stale_update_artifacts_with_lock(current_exe, &pending_update_lock_path());
 }
 
 pub fn cleanup_stale_update_artifacts_with_lock(current_exe: &Path, lock_path: &Path) {
-    if lock_path.exists() {
-        return;
-    }
     let new_path = sibling_with_suffix(current_exe, ".new");
     let bak_path = sibling_with_suffix(current_exe, ".bak");
-    let _ = fs::remove_file(new_path);
-    let _ = fs::remove_file(bak_path);
+
+    if let Ok(raw) = fs::read_to_string(lock_path) {
+        if let Some(rec) = UpdateLockRecord::parse(&raw) {
+            if rec.updater_pid != 0 && is_pid_alive(rec.updater_pid) {
+                return; // Proses updater masih aktif -> jangan ganggu
+            }
+            match rec.stage {
+                UpdateStage::Preparing => {
+                    // Terputus sebelum menyentuh target_exe -> aman bersihkan lock & .new (JANGAN hapus .bak!)
+                    let _ = fs::remove_file(&new_path);
+                    let _ = fs::remove_file(lock_path);
+                }
+                UpdateStage::Swapping | UpdateStage::WaitingAck => {
+                    let _ = fs::remove_file(&new_path);
+                    let effective_bak = if rec.bak_path.exists() {
+                        rec.bak_path.clone()
+                    } else {
+                        bak_path.clone()
+                    };
+                    if effective_bak.exists() {
+                        let escalated = UpdateLockRecord {
+                            stage: UpdateStage::RollbackRequired,
+                            updater_pid: 0,
+                            token: rec.token,
+                            target_exe: if rec.target_exe.as_os_str().is_empty() {
+                                current_exe.to_path_buf()
+                            } else {
+                                rec.target_exe
+                            },
+                            bak_path: effective_bak,
+                        };
+                        let _ = write_lock_overwrite(lock_path, &escalated);
+                    } else {
+                        let _ = fs::remove_file(lock_path);
+                    }
+                }
+                UpdateStage::RollbackRequired => {
+                    // Pertahankan lock & .bak hingga pengguna memulihkan
+                    let _ = fs::remove_file(&new_path);
+                }
+            }
+            return;
+        }
+        // Format lock rusak -> jika tidak ada .bak, bersihkan lock agar tidak mengunci permanen
+        if !bak_path.exists() {
+            let _ = fs::remove_file(lock_path);
+        }
+        let _ = fs::remove_file(&new_path);
+        return;
+    }
+
+    // Tidak ada lock: bersihkan hanya .new sementara. JANGAN PERNAH menghapus .bak tanpa transaksi yang selesai!
+    let _ = fs::remove_file(&new_path);
+}
+
+fn write_lock_overwrite(lock_path: &Path, rec: &UpdateLockRecord) -> Result<(), String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Gagal membuat folder transaksi {}: {e}", parent.display()))?;
+    }
+    let mut f = File::create(lock_path)
+        .map_err(|e| format!("Gagal memperbarui lock transaksi {}: {e}", lock_path.display()))?;
+    f.write_all(rec.serialize().as_bytes())
+        .map_err(|e| format!("Gagal menulis isi lock transaksi: {e}"))?;
+    f.sync_all()
+        .map_err(|e| format!("Gagal flush lock transaksi: {e}"))?;
+    Ok(())
 }
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1108,61 +1258,83 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Jika lock `ROLLBACK_REQUIRED|<bak_path>` masih aktif dari rollback gagal sebelumnya,
-/// tolak update baru dan tawarkan pemulihan backup kepada pengguna agar backup lama tidak pernah hilang.
+/// Memeriksa lock transaksi atau file `.bak` yang tertinggal sebelum memulai update baru:
+/// - Jika lock `PREPARING` berasal dari proses updater yang sudah mati -> pulihkan otomatis dan lanjutkan cek update!
+/// - Jika `ROLLBACK_REQUIRED` atau ditemukan `.bak` tanpa lock -> tawarkan pemulihan backup kepada pengguna!
 fn check_pending_rollback_recovery() -> Option<Result<(), String>> {
+    let target_exe = std::env::current_exe().ok()?;
     let lock_path = pending_update_lock_path();
-    let content = fs::read_to_string(&lock_path).ok()?;
-    let trimmed = content.trim();
+    let default_bak = sibling_with_suffix(&target_exe, ".bak");
 
-    if let Some(bak_str) = trimmed.strip_prefix("ROLLBACK_REQUIRED|") {
-        let bak_path = PathBuf::from(bak_str.trim());
-        let choice = msg_box(
-            "Pemulihan Backup Diperlukan — Sigita Display",
-            &format!(
-                "Update sebelumnya gagal rollback otomatis dan file backup versi stabil masih tersimpan di:\n{}\n\n\
-                 Update baru diblokir demi melindungi backup tersebut.\n\
-                 Pulihkan versi stabil dari backup sekarang?",
-                bak_path.display()
-            ),
-            MB_YESNO | MB_ICONQUESTION,
-        );
-        if choice != IDYES {
-            return Some(Ok(()));
-        }
+    // Pulihkan dulu orphan lock `PREPARING` jika ada
+    cleanup_stale_update_artifacts_with_lock(&target_exe, &lock_path);
 
-        let target_exe = match std::env::current_exe() {
-            Ok(p) => p,
-            Err(e) => return Some(Err(format!("Gagal membaca lokasi aplikasi: {e}"))),
-        };
-        signal_any_running_host_quit();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && is_host_running() {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        match rollback_from_backup(&target_exe, &bak_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&lock_path);
-                let _ = fs::remove_dir_all(engine_cache_dir());
-                let _ = Command::new(&target_exe).spawn();
-                msg_box(
-                    "Pemulihan Berhasil — Sigita Display",
-                    "Versi stabil berhasil dipulihkan dari backup dan dijalankan ulang.",
-                    MB_OK | MB_ICONINFORMATION,
-                );
-                Some(Ok(()))
+    let recovery_bak: Option<PathBuf> = if let Ok(raw) = fs::read_to_string(&lock_path) {
+        if let Some(rec) = UpdateLockRecord::parse(&raw) {
+            if rec.updater_pid != 0 && is_pid_alive(rec.updater_pid) {
+                return Some(Err(
+                    "Proses update lain sedang berjalan. Tunggu hingga selesai.".to_string(),
+                ));
             }
-            Err(e) => Some(Err(format!(
-                "Pemulihan backup gagal ({e}). File backup tetap dilindungi di:\n{}",
-                bak_path.display()
-            ))),
+            if rec.bak_path.exists() {
+                Some(rec.bak_path)
+            } else if default_bak.exists() {
+                Some(default_bak)
+            } else {
+                let _ = fs::remove_file(&lock_path);
+                None
+            }
+        } else if default_bak.exists() {
+            Some(default_bak)
+        } else {
+            let _ = fs::remove_file(&lock_path);
+            None
         }
+    } else if default_bak.exists() {
+        // File .bak ada meskipun tanpa lock -> JANGAN dihapus diam-diam, tawarkan pemulihan!
+        Some(default_bak)
     } else {
-        Some(Err(
-            "Ada transaksi update sebelumnya yang belum selesai (pending_update.lock aktif). Selesaikan atau restart aplikasi terlebih dahulu."
-                .to_string(),
-        ))
+        None
+    };
+
+    let bak_path = recovery_bak?;
+
+    let choice = msg_box(
+        "Pemulihan Backup Diperlukan — Sigita Display",
+        &format!(
+            "Ditemukan file backup versi stabil dari transaksi update sebelumnya di:\n{}\n\n\
+             Update baru diblokir demi melindungi backup tersebut.\n\
+             Pulihkan versi stabil dari backup sekarang?",
+            bak_path.display()
+        ),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+    if choice != IDYES {
+        return Some(Ok(()));
+    }
+
+    signal_any_running_host_quit();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && is_host_running() {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    match rollback_from_backup(&target_exe, &bak_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&lock_path);
+            let _ = fs::remove_dir_all(engine_cache_dir());
+            let _ = Command::new(&target_exe).spawn();
+            msg_box(
+                "Pemulihan Berhasil — Sigita Display",
+                "Versi stabil berhasil dipulihkan dari backup dan dijalankan ulang.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+            Some(Ok(()))
+        }
+        Err(e) => Some(Err(format!(
+            "Pemulihan backup gagal ({e}). File backup tetap dilindungi di:\n{}",
+            bak_path.display()
+        ))),
     }
 }
 
@@ -1196,6 +1368,9 @@ pub fn evaluate_ready_ack_content(
     let Some(state) = parts.next() else {
         return ReadyAckStatus::Failed("Format readiness ACK tidak menyertakan status komponen.".to_string());
     };
+    if parts.next().is_some() {
+        return ReadyAckStatus::Failed("Format readiness ACK tidak valid (field berlebih).".to_string());
+    }
     if tok != expected_token || ver != expected_version {
         return ReadyAckStatus::Pending;
     }
@@ -1229,9 +1404,9 @@ pub fn validate_ready_ack_content(
     evaluate_ready_ack_content(content, expected_token, expected_version) == ReadyAckStatus::Ready
 }
 
-/// Membuat lock transaksi secara EKSKLUSIF (`create_new(true)`).
-/// TIDAK PERNAH menimpa lock yang sudah ada (termasuk `ROLLBACK_REQUIRED`) sehingga backup sebelumnya 100% terlindungi!
-fn create_update_lock(lock_path: &Path, token: &str, target_exe: &Path) -> Result<(), String> {
+/// Membuat lock transaksi secara EKSKLUSIF (`create_new(true)`) pada tahap `PREPARING`.
+/// TIDAK PERNAH menimpa lock yang sudah ada sehingga transaksi aktif maupun `ROLLBACK_REQUIRED` 100% terlindungi!
+fn create_update_lock(lock_path: &Path, rec: &UpdateLockRecord) -> Result<(), String> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Gagal membuat folder transaksi {}: {e}", parent.display()))?;
@@ -1248,8 +1423,7 @@ fn create_update_lock(lock_path: &Path, token: &str, target_exe: &Path) -> Resul
                 format!("Gagal membuat lock transaksi {}: {e}", lock_path.display())
             }
         })?;
-    let body = format!("{token}|{}", target_exe.display());
-    f.write_all(body.as_bytes())
+    f.write_all(rec.serialize().as_bytes())
         .map_err(|e| format!("Gagal menyimpan isi lock transaksi: {e}"))?;
     f.sync_all()
         .map_err(|e| format!("Gagal flush lock transaksi ke disk: {e}"))?;
@@ -1286,10 +1460,21 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     let lock_path = pending_update_lock_path();
     let ack_path = ready_ack_path();
     let token = generate_update_token();
+    let expected_bak = sibling_with_suffix(target_exe, ".bak");
 
-    // Pasang lock transaksi SEBELUM menghentikan host atau melakukan swap!
-    // Jika gagal dibuat (disk penuh / permission), BATALKAN update sebelum menyentuh Host yang sedang berjalan.
-    if let Err(e) = create_update_lock(&lock_path, &token, target_exe) {
+    // Pulihkan dulu orphan PREPARING lock bila ada
+    cleanup_stale_update_artifacts_with_lock(target_exe, &lock_path);
+
+    let mut lock_rec = UpdateLockRecord {
+        stage: UpdateStage::Preparing,
+        updater_pid: std::process::id(),
+        token: token.clone(),
+        target_exe: target_exe.to_path_buf(),
+        bak_path: expected_bak.clone(),
+    };
+
+    // Pasang lock transaksi eksklusif (PREPARING) SEBELUM menghentikan host atau melakukan swap!
+    if let Err(e) = create_update_lock(&lock_path, &lock_rec) {
         msg_box(
             "Sigita Display — Update Dibatalkan (Aman)",
             &format!(
@@ -1312,11 +1497,21 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
     }
     std::thread::sleep(Duration::from_millis(500));
 
-    // 2. Lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi siap!)
+    // 2. Transisi ke SWAPPING & lakukan same-volume atomic swap (pertahankan .bak sampai host baru terkonfirmasi siap!)
+    lock_rec.stage = UpdateStage::Swapping;
+    let _ = write_lock_overwrite(&lock_path, &lock_rec);
+
     let bak_path = match atomic_replace_keep_backup(&staged_self, target_exe, exp_sha) {
         Ok(bak) => bak,
         Err(err) => {
-            let _ = fs::remove_file(&lock_path);
+            // Jika .bak sudah ada dari insiden sebelumnya, JANGAN hapus lock — eskalasi ke ROLLBACK_REQUIRED agar .bak tetap terlindungi!
+            if expected_bak.exists() {
+                lock_rec.stage = UpdateStage::RollbackRequired;
+                lock_rec.updater_pid = 0;
+                let _ = write_lock_overwrite(&lock_path, &lock_rec);
+            } else {
+                let _ = fs::remove_file(&lock_path);
+            }
             let _ = Command::new(target_exe).spawn();
             msg_box(
                 "Sigita Display — Update Dibatalkan (Aman)",
@@ -1329,15 +1524,16 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
         }
     };
 
-    // Bersihkan cache engine versi lama agar launcher mengekstrak engine versi baru
+    // 3. Transisi ke WAITING_ACK, bersihkan cache engine lama, jalankan binary baru & tunggu readiness ack!
+    lock_rec.stage = UpdateStage::WaitingAck;
+    let _ = write_lock_overwrite(&lock_path, &lock_rec);
     let _ = fs::remove_dir_all(engine_cache_dir());
 
-    // 3. Jalankan binary baru dengan token verifikasi & tunggu readiness ack dari Host baru!
     let launch_confirmed = match Command::new(target_exe)
         .env("SIGITA_UPDATE_READY_TOKEN", &token)
         .spawn()
     {
-        Ok(_) => wait_for_host_ready_ack(&ack_path, &token, CURRENT_VERSION, Duration::from_secs(12)),
+        Ok(_) => wait_for_host_ready_ack(&ack_path, &token, CURRENT_VERSION, Duration::from_secs(15)),
         Err(_) => false,
     };
 
@@ -1362,15 +1558,14 @@ pub fn run_swap_update(target_exe: &Path, expected_sha256: Option<&str>) {
                 );
             }
             Err(rb_err) => {
-                // PENTING: PERTAHANKAN pending_update.lock agar startup berikutnya TIDAK menghapus .bak!
-                let _ = fs::write(
-                    &lock_path,
-                    format!("ROLLBACK_REQUIRED|{}", bak_path.display()),
-                );
+                // PENTING: PERTAHANKAN lock dalam status ROLLBACK_REQUIRED agar backup .bak 100% terlindungi!
+                lock_rec.stage = UpdateStage::RollbackRequired;
+                lock_rec.updater_pid = 0;
+                let _ = write_lock_overwrite(&lock_path, &lock_rec);
                 msg_box(
                     "Sigita Display — Rollback Gagal",
                     &format!(
-                        "Versi baru gagal mengonfirmasi startup dan rollback otomatis gagal ({rb_err}).\n\nFile backup dilindungi di:\n{}\n\nSilakan salin file .bak tersebut menimpa sigita-display.exe secara manual.",
+                        "Versi baru gagal mengonfirmasi startup dan rollback otomatis gagal ({rb_err}).\n\nFile backup dilindungi di:\n{}\n\nSilakan klik 'Cek Update' untuk memulihkan otomatis atau salin file .bak tersebut menimpa sigita-display.exe.",
                         bak_path.display()
                     ),
                     MB_OK | MB_ICONERROR,
@@ -1620,29 +1815,39 @@ mod tests {
 
         let target = tmp_dir.join("sigita-display.exe");
         let staged = tmp_dir.join("staged.exe");
+        let bak = sibling_with_suffix(&target, ".bak");
         let lock = tmp_dir.join("pending_update.lock");
         fs::write(&target, b"OLD_VERSION_BYTES").unwrap();
         fs::write(&staged, b"NEW_VERSION_BYTES").unwrap();
-        fs::write(&lock, b"active-tx").unwrap();
+
+        let rec = UpdateLockRecord {
+            stage: UpdateStage::WaitingAck,
+            updater_pid: std::process::id(), // aktif hidup
+            token: "tok-active".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak.clone(),
+        };
+        create_update_lock(&lock, &rec).unwrap();
 
         let sha = sha256_file(&staged).unwrap();
-        let bak = atomic_replace_keep_backup(&staged, &target, &sha).unwrap();
+        let bak_created = atomic_replace_keep_backup(&staged, &target, &sha).unwrap();
+        assert_eq!(bak_created, bak);
         assert!(bak.exists());
 
         // Simulasi launcher baru startup ketika transaksi update MASIH aktif:
         // .bak WAJIB tetap ada dan TIDAK boleh dihapus!
         cleanup_stale_update_artifacts_with_lock(&target, &lock);
-        assert!(bak.exists(), ".bak tidak boleh dihapus saat pending_update.lock aktif");
+        assert!(bak.exists(), ".bak tidak boleh dihapus saat transaksi aktif");
 
         // Rollback HARUS berhasil mengembalikan versi lama!
         rollback_from_backup(&target, &bak).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"OLD_VERSION_BYTES");
 
-        // Setelah lock dilepas, startup berikutnya membersihkan sisa .bak/.new
-        let _ = fs::write(&bak, b"LEFTOVER");
+        // .bak TANPA lock pun TIDAK BOLEH dihapus diam-diam oleh startup cleanup!
+        let _ = fs::write(&bak, b"UNTRACKED_BACKUP");
         let _ = fs::remove_file(&lock);
         cleanup_stale_update_artifacts_with_lock(&target, &lock);
-        assert!(!bak.exists());
+        assert!(bak.exists(), ".bak tanpa lock harus tetap dilindungi!");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -1662,6 +1867,13 @@ mod tests {
         ));
         assert!(validate_ready_ack_content(
             &format!("tok-123|1.0.0|{my_pid}|reconnecting"),
+            "tok-123",
+            "1.0.0"
+        ));
+
+        // Field ke-5 berlebih WAJIB ditolak!
+        assert!(!validate_ready_ack_content(
+            &format!("tok-123|1.0.0|{my_pid}|active|unexpected"),
             "tok-123",
             "1.0.0"
         ));
@@ -1719,8 +1931,14 @@ mod tests {
         fs::write(&target, b"BROKEN_NEW").unwrap();
         fs::write(&staged2, b"SECOND_UPDATE").unwrap();
         fs::write(&bak, b"GOOD_OLD_BACKUP").unwrap();
-        create_update_lock(&lock, "tok-fail", &target).unwrap();
-        fs::write(&lock, format!("ROLLBACK_REQUIRED|{}", bak.display())).unwrap();
+        let rb_rec = UpdateLockRecord {
+            stage: UpdateStage::RollbackRequired,
+            updater_pid: 0,
+            token: "tok-fail".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak.clone(),
+        };
+        create_update_lock(&lock, &rb_rec).unwrap();
 
         // 1. Startup berikutnya TIDAK BOLEH menghapus .bak selama ROLLBACK_REQUIRED lock ada!
         cleanup_stale_update_artifacts_with_lock(&target, &lock);
@@ -1728,16 +1946,64 @@ mod tests {
         assert_eq!(fs::read(&bak).unwrap(), b"GOOD_OLD_BACKUP");
 
         // 2. Mencoba update KEDUA saat ROLLBACK_REQUIRED aktif WAJIB ditolak & .bak tetap utuh!
-        let second_lock = create_update_lock(&lock, "second-update", &target);
-        assert!(second_lock.is_err());
+        let second_rec = UpdateLockRecord {
+            stage: UpdateStage::Preparing,
+            updater_pid: std::process::id(),
+            token: "second-update".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak.clone(),
+        };
+        assert!(create_update_lock(&lock, &second_rec).is_err());
         assert!(fs::read_to_string(&lock).unwrap().starts_with("ROLLBACK_REQUIRED|"));
 
         // 3. Bahkan atomic_replace_keep_backup menolak menghapus .bak yang masih ada!
         let sha2 = sha256_file(&staged2).unwrap();
-        let second_swap = atomic_replace_keep_backup(&staged2, &target, &sha2);
-        assert!(second_swap.is_err());
+        assert!(atomic_replace_keep_backup(&staged2, &target, &sha2).is_err());
         assert!(bak.exists());
         assert_eq!(fs::read(&bak).unwrap(), b"GOOD_OLD_BACKUP");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn orphan_preparing_lock_from_dead_updater_is_auto_recovered_on_startup() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sigita_orphan_prep_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let target = tmp_dir.join("sigita-display.exe");
+        let new_file = sibling_with_suffix(&target, ".new");
+        let bak = sibling_with_suffix(&target, ".bak");
+        let lock = tmp_dir.join("pending_update.lock");
+
+        fs::write(&target, b"ORIGINAL_EXE").unwrap();
+        fs::write(&new_file, b"PARTIAL_NEW").unwrap();
+
+        // Simulasi updater mati mendadak di tahap PREPARING (PID 0 = mati, belum menyentuh target)
+        let orphan_rec = UpdateLockRecord {
+            stage: UpdateStage::Preparing,
+            updater_pid: 0,
+            token: "tok-crashed-pre-swap".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak.clone(),
+        };
+        create_update_lock(&lock, &orphan_rec).unwrap();
+
+        // Startup berikutnya WAJIB otomatis membersihkan orphan PREPARING lock & .new
+        cleanup_stale_update_artifacts_with_lock(&target, &lock);
+        assert!(!lock.exists(), "Orphan PREPARING lock harus otomatis dibersihkan");
+        assert!(!new_file.exists(), "Sisa file .new harus dibersihkan");
+
+        // Update baru kini HARUS bisa membuat lock tanpa terblokir permanen!
+        let fresh_rec = UpdateLockRecord {
+            stage: UpdateStage::Preparing,
+            updater_pid: std::process::id(),
+            token: "tok-fresh".to_string(),
+            target_exe: target.clone(),
+            bak_path: bak,
+        };
+        assert!(create_update_lock(&lock, &fresh_rec).is_ok());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

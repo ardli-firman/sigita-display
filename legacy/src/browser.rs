@@ -42,11 +42,18 @@ pub fn apply_prevent_sleep(active: bool) {
 }
 
 /// Mendeteksi browser berbasis Chromium (Chrome / Edge / Chromium / Brave / Supermium) di Win 7/10/11.
+/// Memvalidasi header Windows PE (`MZ` + `PE\0\0`) sekaligus sehingga file rusak/dummy juga tertolak saat standby!
 pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = custom_path {
         let trimmed = p.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            return Some(PathBuf::from(trimmed));
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            // Jika user mengatur path browser kustom, WAJIB valid sebagai PE executable (jangan diam-diam fallback)
+            return if is_valid_pe_executable(&path) {
+                Some(path)
+            } else {
+                None
+            };
         }
     }
 
@@ -71,7 +78,7 @@ pub fn detect_browser(custom_path: Option<&str>) -> Option<PathBuf> {
 
     for c in candidates {
         let path = PathBuf::from(c);
-        if path.exists() {
+        if is_valid_pe_executable(&path) {
             return Some(path);
         }
     }
@@ -597,6 +604,8 @@ mod tests {
     fn dummy_non_pe_browser_fails_fast_with_error() {
         let tmp = std::env::temp_dir().join(format!("sigita_bad_pe_{}.exe", std::process::id()));
         std::fs::write(&tmp, b"NOT A VALID PE EXECUTABLE").unwrap();
+        // detect_browser juga WAJIB menolak file non-PE saat standby!
+        assert!(detect_browser(Some(&tmp.to_string_lossy())).is_none());
         let job = ProcessJob::create().unwrap();
         let res = spawn_process_in_job(&tmp, &[], &job);
         let _ = std::fs::remove_file(&tmp);

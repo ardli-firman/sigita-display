@@ -73,6 +73,7 @@ struct HostState {
     startup_ready: bool,
     is_reconnecting: bool,
     shutting_down: bool,
+    ready_ack_sent: bool,
     webview_recovery_attempts: u32,
     tray: TrayController,
     display: DisplayWindow,
@@ -235,6 +236,42 @@ impl HostState {
         self.status.updated_at = Local::now().format("%H:%M:%S").to_string();
         self.status.save_snapshot();
         self.tray.update_status(state, &status_text);
+        self.try_emit_ready_ack();
+    }
+
+    /// Mengirim readiness ACK 4-field ke updater HANYA ketika startup & state aktual sudah pasti:
+    /// - `Connecting` (startup delay / sedang memuat awal): TUNGGU — jangan kirim ACK prematur!
+    /// - `WebViewError` atau `init_error().is_some()`: langsung kirim `webview_error` agar updater rollback.
+    /// - `Active` / `PreviewPrimary` / `WaitingForSecondScreen` / `Hidden` / `NoUrl` / `Reconnecting`: kirim status sehat.
+    fn try_emit_ready_ack(&mut self) {
+        if self.ready_ack_sent || self.shutting_down {
+            return;
+        }
+        if std::env::var("SIGITA_UPDATE_READY_TOKEN").is_err() {
+            return;
+        }
+
+        if self.display.init_error().is_some() {
+            self.ready_ack_sent = true;
+            write_update_ready_ack("webview_error");
+            return;
+        }
+
+        let tag_opt = match self.status.state {
+            DisplayStateKind::Connecting => None, // Masih startup delay / navigasi awal -> tunggu!
+            DisplayStateKind::WebViewError => Some("webview_error"),
+            DisplayStateKind::Active => Some("active"),
+            DisplayStateKind::PreviewPrimary => Some("preview_primary"),
+            DisplayStateKind::WaitingForSecondScreen => Some("waiting_monitor"),
+            DisplayStateKind::Hidden => Some("hidden"),
+            DisplayStateKind::NoUrl => Some("no_url"),
+            DisplayStateKind::Reconnecting => Some("reconnecting"),
+        };
+
+        if let Some(tag) = tag_opt {
+            self.ready_ack_sent = true;
+            write_update_ready_ack(tag);
+        }
     }
 
     fn schedule_reconnect(&mut self, url: &str, err_code: i32) {
@@ -624,6 +661,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         startup_ready: !need_startup_delay,
         is_reconnecting: false,
         shutting_down: false,
+        ready_ack_sent: false,
         webview_recovery_attempts: 0,
         tray,
         display,
@@ -806,23 +844,7 @@ unsafe extern "system" fn host_wnd_proc(
                     }
                     TIMER_READY_ACK => {
                         let _ = KillTimer(Some(hwnd), TIMER_READY_ACK);
-                        if !state.shutting_down {
-                            if state.display.init_error().is_some() {
-                                write_update_ready_ack("webview_error");
-                            } else {
-                                let tag = match state.status.state {
-                                    DisplayStateKind::Active => "active",
-                                    DisplayStateKind::PreviewPrimary => "preview_primary",
-                                    DisplayStateKind::WaitingForSecondScreen => "waiting_monitor",
-                                    DisplayStateKind::Hidden => "hidden",
-                                    DisplayStateKind::NoUrl => "no_url",
-                                    DisplayStateKind::Reconnecting => "reconnecting",
-                                    DisplayStateKind::Connecting => "active",
-                                    DisplayStateKind::WebViewError => "webview_error",
-                                };
-                                write_update_ready_ack(tag);
-                            }
-                        }
+                        state.try_emit_ready_ack();
                     }
                     _ => {}
                 }
