@@ -27,9 +27,9 @@ use windows::Win32::System::Power::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     PostMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CS_VREDRAW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_SIZE,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::app_info;
@@ -453,21 +453,36 @@ impl DisplayWindow {
 
     /// Menempelkan borderless window tepat ke koordinat monitor target (tanpa mencuri fokus layar utama).
     pub fn show_on_monitor(&mut self, monitor: &MonitorInfo, always_on_top: bool) {
+        let was_always_on_top = self.always_on_top;
         let needs_move = self.last_target_monitor.as_ref() != Some(monitor)
-            || self.always_on_top != always_on_top
+            || was_always_on_top != always_on_top
             || !self.is_visible;
 
         self.last_target_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
 
-        let insert_after = if always_on_top {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
-
+        // Catatan Win32: HWND_NOTOPMOST tidak mengubah z-order jika jendela sudah non-topmost,
+        // sehingga jendela Preview/Display bisa tertimbun di belakang jendela Pengaturan!
+        // Gunakan HWND_TOP (+ SWP_NOACTIVATE) saat non-topmost agar langsung terlihat tanpa mencuri fokus,
+        // dan lepas status topmost dulu jika sebelumnya always_on_top = true.
         if needs_move {
             unsafe {
+                if !always_on_top && was_always_on_top {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                let insert_after = if always_on_top {
+                    HWND_TOPMOST
+                } else {
+                    HWND_TOP
+                };
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(insert_after),

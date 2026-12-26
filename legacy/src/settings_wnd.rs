@@ -62,6 +62,7 @@ struct SettingsDialogState {
     font_regular: HFONT,
     font_bold: HFONT,
     monitors: Vec<MonitorInfo>,
+    preview_on_primary: bool,
 }
 
 thread_local! {
@@ -142,6 +143,7 @@ pub fn open_or_focus_settings(
             font_regular,
             font_bold,
             monitors: Vec::new(),
+            preview_on_primary,
         });
     });
 
@@ -154,7 +156,8 @@ pub fn open_or_focus_settings(
 
 pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
     DIALOG_STATE.with(|s| {
-        if let Some(ref st) = *s.borrow() {
+        if let Some(ref mut st) = *s.borrow_mut() {
+            st.preview_on_primary = preview_on_primary;
             set_ctrl_text(st.hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
             set_ctrl_text(
                 st.hwnd,
@@ -384,12 +387,23 @@ fn is_checked(hwnd: HWND, id: i32) -> bool {
 }
 
 fn handle_save(hwnd: HWND) {
+    if save_form_and_apply(hwnd) {
+        show_msg(
+            hwnd,
+            "Pengaturan Tersimpan",
+            "Konfigurasi Sigita Display berhasil disimpan dan diterapkan.",
+            false,
+        );
+    }
+}
+
+fn save_form_and_apply(hwnd: HWND) -> bool {
     let raw_url = get_ctrl_text(hwnd, ID_EDIT_URL);
     let url = match normalize_and_validate_url(&raw_url) {
         Ok(u) => u,
         Err(e) => {
             show_msg(hwnd, "URL Tidak Valid", &e, true);
-            return;
+            return false;
         }
     };
 
@@ -457,7 +471,7 @@ fn handle_save(hwnd: HWND) {
 
     if let Err(e) = cfg.save() {
         show_msg(hwnd, "Gagal Menyimpan", &e, true);
-        return;
+        return false;
     }
     if let Err(e) = autostart::set_autostart(cfg.auto_start) {
         show_msg(hwnd, "Peringatan Auto-Start", &e, true);
@@ -468,13 +482,7 @@ fn handle_save(hwnd: HWND) {
             PostMessageW(host_hwnd, WM_SETTINGS_APPLIED, 0, 0);
         }
     }
-
-    show_msg(
-        hwnd,
-        "Pengaturan Tersimpan",
-        "Konfigurasi Sigita Display berhasil disimpan dan diterapkan.",
-        false,
-    );
+    true
 }
 
 fn show_msg(hwnd: HWND, title: &str, body: &str, is_error: bool) {
@@ -521,6 +529,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                 }
                 ID_BTN_PREVIEW => {
+                    let is_currently_preview = DIALOG_STATE
+                        .with(|s| s.borrow().as_ref().map(|d| d.preview_on_primary).unwrap_or(false));
+                    if !is_currently_preview && !save_form_and_apply(hwnd) {
+                        return 0;
+                    }
                     if host_hwnd != 0 {
                         PostMessageW(host_hwnd, WM_SETTINGS_PREVIEW_TOGGLE, 0, 0);
                     }

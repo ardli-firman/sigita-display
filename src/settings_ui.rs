@@ -167,13 +167,43 @@ impl SettingsView {
 
     fn toggle_preview_primary(&mut self, cx: &mut Context<Self>) {
         let next = !self.status.preview_on_primary;
+        if next {
+            // Pastikan URL yang baru diketik di kolom input langsung tersimpan & diterapkan
+            // walau user belum sempat klik tombol "Simpan & Terapkan".
+            let raw_url = self.url_input.read(cx).value().to_string();
+            let normalized_url = match normalize_and_validate_url(&raw_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.feedback = Some((
+                        true,
+                        format!("Isi URL website antrian yang valid terlebih dahulu sebelum Preview ({e})."),
+                    ));
+                    cx.notify();
+                    return;
+                }
+            };
+
+            let needs_save = self.config.queue_url != normalized_url
+                || !app_info::config_path().exists();
+            if needs_save {
+                self.config.queue_url = normalized_url;
+                if let Err(e) = self.config.save() {
+                    self.feedback = Some((true, format!("Gagal menyimpan URL untuk preview: {e}")));
+                    cx.notify();
+                    return;
+                }
+                let _ = autostart::set_autostart(self.config.auto_start);
+                let _ = instance::send_command(&IpcCommand::ApplyConfig);
+            }
+        }
+
         match instance::send_command(&IpcCommand::SetPreviewPrimary { enabled: next }) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.feedback = Some((
                     false,
                     if next {
-                        "Mode Preview di Layar Utama AKTIF.".to_string()
+                        "Mode Preview di Layar Utama AKTIF. Tekan Ctrl+Alt+Shift+S atau klik Tray untuk menutup.".to_string()
                     } else {
                         "Mode Preview di Layar Utama dimatikan.".to_string()
                     },
