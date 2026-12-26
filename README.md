@@ -20,6 +20,7 @@ Opsi CLI diagnostik/override (opsional untuk teknisi IT):
 - **Auto-Reconnect LAN:** Jika PC baru menyala dan jaringan lokal/server antrian belum siap, layar menampilkan status *Menghubungkan ke Server Antrian...* dan otomatis mencoba ulang berkala.
 - **Multi-GPU & Hot-Plug Safe:** Mendeteksi semua monitor lintas iGPU Motherboard dan VGA External menggunakan Windows CCD DisplayConfig (`QueryDisplayConfig`) + `EnumDisplayMonitors`, menampilkan nama GPU & konektor (`HDMI`, `VGA`, `DisplayPort`, `USB`), dilengkapi tombol **Identifikasi Layar**.
 - **Proteksi Layar Utama:** Jika TV/monitor kedua mati atau kabelnya dicabut, display antrian otomatis disembunyikan (tidak pernah lompat menutupi layar kerja utama). Tersedia tombol manual **Preview di Layar Utama** khusus untuk testing.
+- **Pintasan Darurat Global (`Ctrl + Alt + Shift + S`):** Jika tampilan antrian salah monitor atau menutupi layar kasir saat **Always on Top** aktif, tekan **`Ctrl + Alt + Shift + S`** kapan saja untuk langsung menyembunyikan layar antrian (nonaktif persisten sehingga tidak muncul otomatis lagi) dan membuka jendela **Pengaturan**.
 - **System Tray Aktif:** Ikon indikator warna live (Hijau = Aktif, Kuning = Menunggu/Reconnect, Abu = Nonaktif, Merah = Error), otomatis muncul kembali jika `explorer.exe` restart (`TaskbarCreated`).
 - **Auto-Start & Uninstall 100% Bebas UAC:**
   - Embedded manifest `asInvoker` + `PerMonitorV2`.

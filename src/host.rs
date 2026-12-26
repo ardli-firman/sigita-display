@@ -10,12 +10,15 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, MSG, SW_RESTORE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 use crate::autostart;
@@ -37,8 +40,10 @@ use crate::tray::{
 
 const HOST_WND_CLASS: &str = "SigitaDisplayHostWindow";
 pub const SETTINGS_WINDOW_TITLE: &str = "Pengaturan — Sigita Display";
+pub const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
 
 const WM_APP_IPC_WAKE: u32 = 0x8000 + 30;
+const HOTKEY_EMERGENCY_HIDE: i32 = 1;
 
 const TIMER_STARTUP_DELAY: usize = 1;
 const TIMER_DISPLAY_DEBOUNCE: usize = 2;
@@ -46,6 +51,13 @@ const TIMER_TOPOLOGY_POLL: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
 const MAX_WEBVIEW_RECOVERY_ATTEMPTS: u32 = 5;
+
+/// Menonaktifkan display & preview secara persisten saat pintasan darurat ditekan
+/// agar timer/watchdog atau event WM_DISPLAYCHANGE tidak memunculkan layar antrian lagi.
+pub fn apply_emergency_hide_config(config: &mut AppConfig, preview_on_primary: &mut bool) {
+    *preview_on_primary = false;
+    config.display_enabled = false;
+}
 
 /// Memastikan callback `NavigationCompleted` masih valid dan belum kadaluarsa
 /// (misalnya ketika Preview ditutup atau monitor kedua dilepas saat halaman masih dimuat).
@@ -529,6 +541,30 @@ impl HostState {
         self.sync_display_and_status(true);
     }
 
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S`):
+    /// langsung mematikan & menyembunyikan layar antrian (termasuk saat Always on Top aktif / salah monitor),
+    /// menyimpan status nonaktif agar tidak muncul lagi otomatis, lalu membuka jendela Pengaturan.
+    fn trigger_emergency_hide(&mut self) {
+        tracing::warn!(
+            "Pintasan darurat ({EMERGENCY_HOTKEY_LABEL}) ditekan! Menyembunyikan layar antrian & membuka Pengaturan..."
+        );
+        apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
+        let _ = self.config.save();
+        self.sync_display_and_status(false);
+        self.set_status(
+            DisplayStateKind::Hidden,
+            format!("Display disembunyikan (Pintasan Darurat {EMERGENCY_HOTKEY_LABEL})"),
+            None,
+            None,
+            None,
+        );
+        self.tray.show_balloon(
+            "Layar Antrian Disembunyikan",
+            "Pintasan darurat Ctrl+Alt+Shift+S aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat.",
+        );
+        self.open_settings_window();
+    }
+
     fn handle_tray_menu_cmd(&mut self, cmd: u32) {
         match cmd {
             MENU_OPEN_SETTINGS => self.open_settings_window(),
@@ -757,6 +793,22 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
         }
     }
 
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S (bekerja walau display Always on Top salah monitor)
+    unsafe {
+        if let Err(e) = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_EMERGENCY_HIDE,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'S' as u32,
+        ) {
+            tracing::warn!(
+                "Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} tidak dapat didaftarkan (mungkin dipakai aplikasi lain): {e}"
+            );
+        } else {
+            tracing::info!("Pintasan darurat global {EMERGENCY_HOTKEY_LABEL} aktif.");
+        }
+    }
+
     // Polling ringan tiap 3 detik untuk mendeteksi hot-plug monitor pada adapter VGA/USB-HDMI
     unsafe {
         let _ = SetTimer(Some(hwnd), TIMER_TOPOLOGY_POLL, 3000, None);
@@ -788,6 +840,7 @@ pub fn run_host(is_autostart: bool) -> Result<()> {
     });
 
     unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_EMERGENCY_HIDE);
         let _ = DestroyWindow(hwnd);
         CoUninitialize();
     }
@@ -870,6 +923,12 @@ unsafe extern "system" fn host_wnd_proc(
             }
             WM_DISPLAY_PROCESS_FAILED => {
                 state.handle_process_failed();
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                if wparam.0 as i32 == HOTKEY_EMERGENCY_HIDE {
+                    state.trigger_emergency_hide();
+                }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
@@ -977,5 +1036,20 @@ mod tests {
         assert!(!should_accept_nav_result(true, true, 1, Some(2)));
         // 4. Navigasi aktif yang cocok & monitor valid -> diterima!
         assert!(should_accept_nav_result(true, true, 2, Some(2)));
+    }
+
+    #[test]
+    fn emergency_hide_disables_display_and_preview_persistently() {
+        let mut cfg = AppConfig {
+            display_enabled: true,
+            always_on_top: true,
+            ..AppConfig::default()
+        };
+        let mut preview = true;
+        apply_emergency_hide_config(&mut cfg, &mut preview);
+        assert!(!cfg.display_enabled);
+        assert!(!preview);
+        // Preferensi always_on_top user tetap terjaga agar tidak hilang saat diaktifkan lagi nanti
+        assert!(cfg.always_on_top);
     }
 }

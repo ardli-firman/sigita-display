@@ -16,11 +16,14 @@ use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage, MSG,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 use crate::autostart::{to_wide_null, SingleInstanceGuard};
@@ -47,6 +50,14 @@ const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_WATCHDOG: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
+
+const HOTKEY_EMERGENCY_HIDE: i32 = 1;
+const EMERGENCY_HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+S";
+
+fn apply_emergency_hide_config(config: &mut AppConfig, preview_on_primary: &mut bool) {
+    *preview_on_primary = false;
+    config.display_enabled = false;
+}
 
 thread_local! {
     static HOST: RefCell<Option<LegacyHost>> = const { RefCell::new(None) };
@@ -343,6 +354,25 @@ impl LegacyHost {
         );
     }
 
+    /// Pintasan darurat global (`Ctrl+Alt+Shift+S`):
+    /// segera hentikan browser/backdrop (termasuk saat Always on Top / salah monitor),
+    /// matikan `display_enabled` secara persisten agar watchdog 2,5 detik tidak membukanya lagi,
+    /// lalu buka jendela Pengaturan.
+    fn trigger_emergency_hide(&mut self) {
+        apply_emergency_hide_config(&mut self.config, &mut self.preview_on_primary);
+        let _ = self.config.save();
+        self.sync_display(false, false);
+        self.set_status(
+            DisplayStateKind::Hidden,
+            format!("Display disembunyikan (Pintasan Darurat {EMERGENCY_HOTKEY_LABEL})"),
+        );
+        self.tray.show_balloon(
+            "Layar Antrian Disembunyikan",
+            "Pintasan darurat Ctrl+Alt+Shift+S aktif. Pengaturan dibuka agar Anda dapat memilih monitor yang tepat.",
+        );
+        self.open_settings();
+    }
+
     fn handle_menu_cmd(&mut self, cmd: u32) {
         match cmd {
             MENU_OPEN_SETTINGS => self.open_settings(),
@@ -512,6 +542,16 @@ fn main() {
         }
     }
 
+    // Daftarkan pintasan darurat global Ctrl+Alt+Shift+S (Win7 SP1 / Win10 / Win11)
+    unsafe {
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_EMERGENCY_HIDE,
+            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+            b'S' as u32,
+        );
+    }
+
     // Watchdog 2.5 detik: cek perubahan topologi monitor & jaga posisi tanpa mencuri fokus
     unsafe {
         SetTimer(hwnd, TIMER_WATCHDOG, 2500, None);
@@ -542,6 +582,7 @@ fn main() {
         *slot.borrow_mut() = None;
     });
     unsafe {
+        UnregisterHotKey(hwnd, HOTKEY_EMERGENCY_HIDE);
         DestroyWindow(hwnd);
     }
 }
@@ -652,6 +693,12 @@ unsafe extern "system" fn host_wnd_proc(
                 launch_manual_updater();
                 0
             }
+            WM_HOTKEY => {
+                if wparam as i32 == HOTKEY_EMERGENCY_HIDE {
+                    host.trigger_emergency_hide();
+                }
+                0
+            }
             WM_DISPLAYCHANGE | WM_POWERBROADCAST => {
                 SetTimer(hwnd, TIMER_DISPLAY_DEBOUNCE, 600, None);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -709,4 +756,23 @@ unsafe extern "system" fn host_wnd_proc(
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_emergency_hide_disables_display_and_preview_persistently() {
+        let mut cfg = AppConfig {
+            display_enabled: true,
+            always_on_top: true,
+            ..AppConfig::default()
+        };
+        let mut preview = true;
+        apply_emergency_hide_config(&mut cfg, &mut preview);
+        assert!(!cfg.display_enabled);
+        assert!(!preview);
+        assert!(cfg.always_on_top);
+    }
 }

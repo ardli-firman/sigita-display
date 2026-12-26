@@ -86,6 +86,7 @@ impl SettingsView {
     fn refresh_monitors_and_status(&mut self, cx: &mut Context<Self>) {
         self.monitors = enumerate_monitors();
         self.status = fetch_live_status();
+        self.config.display_enabled = self.status.display_enabled;
         self.feedback = Some((
             false,
             format!("{} layar terdeteksi & status diperbarui.", self.monitors.len()),
@@ -825,7 +826,7 @@ impl Render for SettingsView {
                             .child(setting_toggle_row(
                                 "sw-ontop",
                                 "Always on Top (Selalu di Atas)",
-                                "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen.",
+                                "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Tekan Ctrl+Alt+Shift+S kapan saja jika salah layar).",
                                 self.config.always_on_top,
                                 muted,
                                 cx.listener(|this, checked: &bool, _, cx| {
@@ -833,6 +834,52 @@ impl Render for SettingsView {
                                     cx.notify();
                                 }),
                             ))
+                            // Banner Pintasan Darurat (jelas & mudah dipahami petugas)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(rgb(0x1e293b))
+                                    .border_1()
+                                    .border_color(rgb(0x0284c7))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(rgb(0x38bdf8))
+                                                    .child("Pintasan Darurat — Sembunyikan Layar & Buka Pengaturan"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(rgb(0x0f172a))
+                                                    .border_1()
+                                                    .border_color(rgb(0x38bdf8))
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(rgb(0xf8fafc))
+                                                    .child("Ctrl + Alt + Shift + S"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xcbd5e1))
+                                            .child("Jika tampilan antrian salah layar atau menutupi layar utama saat Always on Top aktif, tekan Ctrl + Alt + Shift + S kapan saja. Layar antrian akan langsung disembunyikan (tidak muncul otomatis lagi) dan Pengaturan terbuka."),
+                                    ),
+                            )
                             // Toggle Display Enabled
                             .child(setting_toggle_row(
                                 "sw-enabled",

@@ -116,9 +116,9 @@ pub fn open_or_focus_settings(
             title_w.as_ptr(),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             140,
-            90,
+            70,
             660,
-            620,
+            670,
             0,
             0,
             hinst,
@@ -233,7 +233,7 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("BUTTON", "Preview Layar Utama", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 254, 170, 30, ID_BTN_PREVIEW, f_reg);
 
     // Group 3: Browser & Perilaku Windows
-    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 310, 616, 212, 0, f_bold);
+    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 310, 616, 260, 0, f_bold);
     mk("STATIC", "Browser (opsional, kosong = auto Chrome/Edge):", 0, 0, 30, 336, 340, 20, 0, f_reg);
     mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 30, 358, 586, 25, ID_EDIT_BROWSER, f_reg);
 
@@ -248,10 +248,13 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
     mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 480, 170, 22, 0, f_reg);
     mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 476, 60, 24, ID_EDIT_RETRY, f_reg);
 
+    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 512, 586, 20, 0, f_bold);
+    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan Ctrl+Alt+Shift+S untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 532, 586, 32, 0, f_reg);
+
     // Bottom buttons
-    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 536, 140, 32, ID_BTN_UNINSTALL, f_reg);
-    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 536, 118, 32, ID_BTN_TRAY, f_reg);
-    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 536, 140, 32, ID_BTN_SAVE, f_bold);
+    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 584, 140, 32, ID_BTN_UNINSTALL, f_reg);
+    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 584, 118, 32, ID_BTN_TRAY, f_reg);
+    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 584, 140, 32, ID_BTN_SAVE, f_bold);
 }
 
 fn refresh_controls(

@@ -7,8 +7,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
@@ -135,6 +135,28 @@ impl TrayController {
         }
     }
 
+    pub fn show_balloon(&mut self, title: &str, body: &str) {
+        if !self.added {
+            self.add();
+        }
+        let mut nid = self.build_nid();
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        for (dst, src) in nid
+            .szInfoTitle
+            .iter_mut()
+            .zip(title.encode_utf16().take(63))
+        {
+            *dst = src;
+        }
+        for (dst, src) in nid.szInfo.iter_mut().zip(body.encode_utf16().take(255)) {
+            *dst = src;
+        }
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn remove(&mut self) {
         if self.added {
             let nid = self.build_nid();
@@ -171,7 +193,7 @@ pub fn show_context_menu_for_hwnd(
         AppendMenuW(hmenu, MF_STRING, MENU_RELOAD as usize, reload_w.as_ptr());
 
         let toggle_w = to_wide_null(if display_enabled {
-            "Sembunyikan Layar Antrian"
+            "Sembunyikan Layar Antrian\tCtrl+Alt+Shift+S"
         } else {
             "Tampilkan Layar Antrian"
         });
