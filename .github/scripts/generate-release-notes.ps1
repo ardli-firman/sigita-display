@@ -5,7 +5,8 @@
     [string]$Repo,
     [string]$Sha256 = "",
     [long]$SizeBytes = 0,
-    [string]$OutputPath = "dist/release-notes.md"
+    [string]$OutputPath = "dist/release-notes.md",
+    [string]$ExpectedCommit
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +17,7 @@ try {
 }
 
 function Parse-SemVer([string]$TagName) {
-    if ($TagName -match '^v(\d+)\.(\d+)\.(\d+)$') {
+    if ($TagName -cmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
         return [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
     }
     return $null
@@ -32,7 +33,14 @@ $existingTag = & git tag --list $Tag
 if ($LASTEXITCODE -ne 0) {
     throw "Gagal mengecek tag git untuk $Tag."
 }
-$targetRef = if (($existingTag | Where-Object { "$($_)".Trim() -eq $Tag })) { $Tag } else { "HEAD" }
+$targetRef = if ($existingTag) { "refs/tags/$Tag" } else { "HEAD" }
+if ($ExpectedCommit) {
+    $actual = git rev-parse --verify "$targetRef^{commit}"
+    if ($LASTEXITCODE -ne 0 -or $actual -cne $ExpectedCommit) {
+        throw "Commit changelog $Tag berbeda dari commit build."
+    }
+    $targetRef = $actual
+}
 
 # Cari tag semver sebelumnya yang secara historis berada sebelum target
 $allTags = & git tag --merged $targetRef --list "v*.*.*"
@@ -54,19 +62,28 @@ foreach ($t in $allTags) {
     }
 }
 
-$range = if ($prevTag) { "$prevTag..$targetRef" } else { "$targetRef" }
+$range = if ($prevTag) { "refs/tags/$prevTag..$targetRef" } else { "$targetRef" }
 
 # Ambil commit non-merge + deteksi PR merge commit secara terpisah agar PR title maupun commit message langsung terbaca
-$rawCommits = & git log $range --no-merges --pretty=format:"%H`t%h`t%s"
+$rawCommits = & git log $range --no-merges --pretty=format:"%H%x09%h%x09%s%x09%b%x1e" --
 if ($LASTEXITCODE -ne 0) {
     throw "Gagal menjalankan git log (--no-merges) untuk range $range."
 }
 
-$rawPrMerges = & git log $range --merges --pretty=format:"%H`t%h`t%s`t%b%x1e"
+$rawPrMerges = & git log $range --merges --pretty=format:"%H%x09%h%x09%s%x09%b%x1e" --
 if ($LASTEXITCODE -ne 0) {
     throw "Gagal menjalankan git log (--merges) untuk range $range."
 }
 
+$breakingList = New-Object System.Collections.Generic.List[string]
+$footerPattern = '(?m)^BREAKING[ -]CHANGE:[ \t]*([^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*)'
+function Add-BreakingItem($Bullet, $Footers) {
+    $breakingList.Add($Bullet)
+    foreach ($footer in $Footers) {
+        $detail = ($footer.Groups[1].Value -replace '\r?\n\s+', ' ').Trim()
+        if ($detail) { $breakingList.Add("  - $detail") }
+    }
+}
 $prItems = New-Object System.Collections.Generic.List[string]
 $seenPrNums = New-Object System.Collections.Generic.HashSet[string]
 
@@ -89,7 +106,13 @@ if ($mergeJoined) {
                 $prTitle = ($body -split "`r?`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
                 if (-not $prTitle) { $prTitle = $subject }
                 $prTitle = $prTitle.Trim()
-                $prItems.Add("- $prTitle ([#$prNum](https://github.com/$Repo/pull/$prNum), [``$shortHash``](https://github.com/$Repo/commit/$fullHash))")
+                $item = "- $prTitle ([#$prNum](https://github.com/$Repo/pull/$prNum), [``$shortHash``](https://github.com/$Repo/commit/$fullHash))"
+                $footers = [regex]::Matches($body, $footerPattern)
+                if ($footers.Count -or $prTitle -match '^[a-z]+(?:\([^)]+\))?!:') {
+                    Add-BreakingItem $item $footers
+                } else {
+                    $prItems.Add($item)
+                }
             }
         }
     }
@@ -108,42 +131,55 @@ function Format-PrLinks([string]$Text, [string]$RepoName) {
     })
 }
 
-foreach ($line in $rawCommits) {
+foreach ($line in (($rawCommits -join "`n") -split $recSep)) {
     $l = "$line".Trim()
     if (-not $l) { continue }
-    $parts = $l -split "`t", 3
+    $parts = $l -split "`t", 4
     if ($parts.Count -lt 3) { continue }
     $fullHash = $parts[0]
     $shortHash = $parts[1]
     $subject = $parts[2].Trim()
 
-    # Abaikan commit bump versi rilis agar changelog fokus ke perubahan nyata
-    if ($subject -match '^chore\(release\):') { continue }
+    $body = if ($parts.Count -eq 4) { $parts[3] } else { "" }
+    $footers = [regex]::Matches($body, $footerPattern)
+    $breaking = $footers.Count -gt 0
+    if (-not $breaking -and $subject -match '^chore\(release\):\s*(?:bump version to|set initial version to) v?\d+\.\d+\.\d+(?: \(#\d+\))?$') { continue }
 
     $commitLink = "[``$shortHash``](https://github.com/$Repo/commit/$fullHash)"
+    $type = 'other'
+    $prefix = ''
+    $desc = $subject
     if ($subject -match '^(?<type>[a-zA-Z]+)(?:\((?<scope>[^)]+)\))?(?<breaking>!)?:\s*(?<desc>.+)$') {
         $type = $Matches['type'].ToLowerInvariant()
         $scope = $Matches['scope']
-        $desc = Format-PrLinks $Matches['desc'].Trim() $Repo
+        $breaking = $breaking -or [bool]$Matches['breaking']
+        $desc = $Matches['desc'].Trim()
         $prefix = if ($scope) { "**$scope**: " } else { "" }
-        $bullet = "- $prefix$desc ($commitLink)"
-
-        switch ($type) {
-            "feat"     { $featList.Add($bullet) }
-            "fix"      { $fixList.Add($bullet) }
-            "refactor" { $refactorList.Add($bullet) }
-            "perf"     { $refactorList.Add($bullet) }
-            default    { $otherList.Add($bullet) }
-        }
-    } else {
-        $desc = Format-PrLinks $subject $Repo
-        $otherList.Add("- $desc ($commitLink)")
+    }
+    $desc = Format-PrLinks $desc $Repo
+    $bullet = "- $prefix$desc ($commitLink)"
+    if ($breaking) {
+        Add-BreakingItem $bullet $footers
+        continue
+    }
+    switch ($type) {
+        "feat"     { $featList.Add($bullet) }
+        "fix"      { $fixList.Add($bullet) }
+        "refactor" { $refactorList.Add($bullet) }
+        "perf"     { $refactorList.Add($bullet) }
+        default    { $otherList.Add($bullet) }
     }
 }
 
 $md = New-Object System.Collections.Generic.List[string]
 $md.Add("## Perubahan pada $Tag")
 $md.Add("")
+
+if ($breakingList.Count -gt 0) {
+    $md.Add("### :warning: Perubahan yang Memerlukan Perhatian")
+    foreach ($item in $breakingList) { $md.Add($item) }
+    $md.Add("")
+}
 
 if ($prItems.Count -gt 0) {
     $md.Add("### :twisted_rightwards_arrows: Pull Request Digabungkan")
@@ -175,7 +211,7 @@ if ($otherList.Count -gt 0) {
     $md.Add("")
 }
 
-if ($prItems.Count -eq 0 -and $featList.Count -eq 0 -and $fixList.Count -eq 0 -and $refactorList.Count -eq 0 -and $otherList.Count -eq 0) {
+if ($breakingList.Count -eq 0 -and $prItems.Count -eq 0 -and $featList.Count -eq 0 -and $fixList.Count -eq 0 -and $refactorList.Count -eq 0 -and $otherList.Count -eq 0) {
     $md.Add("- Pembaruan pemeliharaan & stabilitas rilis $Tag.")
     $md.Add("")
 }

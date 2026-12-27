@@ -23,22 +23,26 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test release scripts
+        shell: pwsh
+        run: '& ./.github/scripts/test-release.ps1'
+
       - name: Resolve release tag & version
         id: meta
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ inputs.tag }}".Trim()
-          } else {
-            $tag = "${{ github.ref_name }}".Trim()
-          }
-          if (-not ($tag -match '^v(\d+\.\d+\.\d+)$')) {
-            throw "Tag harus berformat vMAJOR.MINOR.PATCH (contoh: v1.0.1). Diterima: $tag"
-          }
-          $ver = $Matches[1]
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          Write-Host "Building Sigita Display $tag (version $ver)"
+          # Keep the workflow's tooling even when rebuilding a tag that predates it.
+          $tools = Join-Path $env:RUNNER_TEMP 'sigita-release'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          Copy-Item .github/scripts/*.ps1 $tools
+          $release = & "$tools/resolve-release.ps1" -Tag $env:RELEASE_TAG -Manual:($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch')
+          "tag=$($release.Tag)" >> $env:GITHUB_OUTPUT
+          "version=$($release.Version)" >> $env:GITHUB_OUTPUT
+          "commit=$($release.Commit)" >> $env:GITHUB_OUTPUT
+          "new_tag=$($release.NewTag)" >> $env:GITHUB_OUTPUT
+          Write-Host "Building $($release.Tag) at $($release.Commit)"
 
       - name: Stamp Cargo.toml versions from tag
         shell: pwsh
@@ -54,10 +58,15 @@ jobs:
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup toolchain install 1.77.2 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.77.2 --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache Cargo registry & git
         uses: actions/cache@v4
@@ -219,18 +228,28 @@ jobs:
           Write-Host "Universal EXE : $($exe.FullName) ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
           Write-Host "SHA-256       : $hash"
 
-          & ./.github/scripts/generate-release-notes.ps1 `
+          & "$env:RUNNER_TEMP/sigita-release/generate-release-notes.ps1" `
             -Tag $tag `
+            -ExpectedCommit "${{ steps.meta.outputs.commit }}" `
             -Repo "${{ github.repository }}" `
             -Sha256 $hash `
             -SizeBytes $exe.Length `
             -OutputPath "dist/release-notes.md"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify release commit before publishing
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP/sigita-release/resolve-release.ps1" `
+            -Tag "${{ steps.meta.outputs.tag }}" `
+            -VerifyCommit "${{ steps.meta.outputs.commit }}" `
+            -AllowMissing:("${{ steps.meta.outputs.new_tag }}" -eq 'True')
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.meta.outputs.commit }}
           name: "Sigita Display ${{ steps.meta.outputs.tag }}"
           body_path: dist/release-notes.md
           generate_release_notes: false
