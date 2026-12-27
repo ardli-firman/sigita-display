@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release tag & version
         id: meta
@@ -217,12 +219,21 @@ jobs:
           Write-Host "Universal EXE : $($exe.FullName) ($([Math]::Round($exe.Length / 1MB, 2)) MB)"
           Write-Host "SHA-256       : $hash"
 
+          & ./.github/scripts/generate-release-notes.ps1 `
+            -Tag $tag `
+            -Repo "${{ github.repository }}" `
+            -Sha256 $hash `
+            -SizeBytes $exe.Length `
+            -OutputPath "dist/release-notes.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "Sigita Display ${{ steps.meta.outputs.tag }}"
-          generate_release_notes: true
+          body_path: dist/release-notes.md
+          generate_release_notes: false
           fail_on_unmatched_files: true
           files: |
             dist/sigita-display.exe
