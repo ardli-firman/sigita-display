@@ -27,16 +27,10 @@ use crate::config::DisplayStateKind;
 const ALERT_WND_CLASS: &str = "SigitaLegacyPrimaryAlertWnd";
 
 pub const WM_ALERT_PRIMARY_ACTION: u32 = 0x8000 + 61;
-pub const WM_ALERT_OPEN_SETTINGS: u32 = 0x8000 + 62;
-
-pub const SLOW_LOADING_ALERT_SECS: u64 = 5;
-
-const BASE_CARD_WIDTH: i32 = 460;
-const BASE_CARD_MIN_HEIGHT: i32 = 260;
-const BASE_EDGE_MARGIN: i32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertCorner {
+    TopCenter,
     BottomRight,
     BottomLeft,
     TopLeft,
@@ -49,159 +43,14 @@ impl AlertCorner {
             Self::BottomRight => Self::BottomLeft,
             Self::BottomLeft => Self::TopLeft,
             Self::TopLeft => Self::TopRight,
-            Self::TopRight => Self::BottomRight,
+            Self::TopRight => Self::TopCenter,
+            Self::TopCenter => Self::BottomRight,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlertTone {
-    Error,
-    Warning,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlertPrimaryAction {
-    RescanScreens,
-    ReloadDisplay,
-    EnableDisplay,
-    OpenSettings,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertSpec {
-    pub tone: AlertTone,
-    pub badge: &'static str,
-    pub title: &'static str,
-    pub summary: &'static str,
-    pub steps: &'static [&'static str],
-    pub primary_btn_label: &'static str,
-    pub primary_action: AlertPrimaryAction,
-}
-
-/// Menentukan apakah Alert Persisten di Layar Utama harus tampil dan isi panduan non-teknisnya.
-pub fn select_alert_spec(
-    state: DisplayStateKind,
-    preview_on_primary: bool,
-    startup_ready: bool,
-    connecting_elapsed_secs: Option<u64>,
-    server_degraded: bool,
-) -> Option<AlertSpec> {
-    if preview_on_primary || !startup_ready {
-        return None;
-    }
-
-    match state {
-        DisplayStateKind::Active => {
-            if server_degraded {
-                Some(AlertSpec {
-                    tone: AlertTone::Warning,
-                    badge: "GANGGUAN SERVER",
-                    title: "Koneksi ke Server Antrian Terganggu",
-                    summary: "Tampilan terakhir masih muncul di TV, namun nomor antrian mungkin belum terbarui.",
-                    steps: &[
-                        "1. Pastikan kabel jaringan (LAN) atau Wi-Fi komputer tetap terhubung.",
-                        "2. Tunggu sebentar — sistem sedang mengecek ulang secara otomatis.",
-                        "3. Jika nomor antrian lama tidak berubah, klik 'Muat Ulang' di bawah.",
-                        "4. Laporkan ke tim IT bila pesan ini tidak hilang (server sedang sibuk).",
-                    ],
-                    primary_btn_label: "Muat Ulang",
-                    primary_action: AlertPrimaryAction::ReloadDisplay,
-                })
-            } else {
-                None
-            }
-        }
-        DisplayStateKind::PreviewPrimary => None,
-        DisplayStateKind::WaitingForSecondScreen => Some(AlertSpec {
-            tone: AlertTone::Error,
-            badge: "LAYAR TV MATI / LEPAS",
-            title: "Layar TV Antrian Tidak Terhubung",
-            summary: "Tampilan antrian sedang tidak muncul di TV ruang tunggu.",
-            steps: &[
-                "1. Pastikan TV atau monitor ruang tunggu sudah menyala.",
-                "2. Periksa kabel layar di komputer dan TV tidak kendor atau terlepas.",
-                "3. Tekan tombol Windows + P di keyboard, lalu pilih 'Extend' (Perluas).",
-                "4. Klik 'Cek Layar' di bawah, atau hubungi tim IT jika masih belum tampil.",
-            ],
-            primary_btn_label: "Cek Layar",
-            primary_action: AlertPrimaryAction::RescanScreens,
-        }),
-        DisplayStateKind::Reconnecting => Some(AlertSpec {
-            tone: AlertTone::Error,
-            badge: "GANGGUAN KONEKSI",
-            title: "Layar Antrian Belum Bisa Dibuka",
-            summary: "Komputer belum bisa terhubung ke server antrian. Sedang mencoba ulang otomatis.",
-            steps: &[
-                "1. Pastikan kabel jaringan (LAN) atau Wi-Fi komputer terpasang dengan baik.",
-                "2. Pastikan komputer server / jaringan kantor sudah menyala.",
-                "3. Tunggu beberapa saat — layar otomatis tampil saat jaringan normal lagi.",
-                "4. Klik 'Coba Lagi' di bawah atau hubungi tim IT jika berlangsung lama.",
-            ],
-            primary_btn_label: "Coba Lagi",
-            primary_action: AlertPrimaryAction::ReloadDisplay,
-        }),
-        DisplayStateKind::Connecting => {
-            if connecting_elapsed_secs.unwrap_or(0) >= SLOW_LOADING_ALERT_SECS {
-                Some(AlertSpec {
-                    tone: AlertTone::Warning,
-                    badge: "MEMUAT LAMBAT",
-                    title: "Halaman Antrian Sedang Lambat Dimuat",
-                    summary: "Server antrian butuh waktu lebih lama dari biasanya untuk merespons.",
-                    steps: &[
-                        "1. Tunggu beberapa saat sampai halaman selesai dimuat.",
-                        "2. Pastikan jaringan kantor tidak sedang terputus.",
-                        "3. Jika terlalu lama tidak muncul, klik 'Muat Ulang' di bawah.",
-                        "4. Hubungi tim IT apabila server antrian terasa sangat lambat.",
-                    ],
-                    primary_btn_label: "Muat Ulang",
-                    primary_action: AlertPrimaryAction::ReloadDisplay,
-                })
-            } else {
-                None
-            }
-        }
-        DisplayStateKind::Hidden => Some(AlertSpec {
-            tone: AlertTone::Warning,
-            badge: "LAYAR DIMATIKAN",
-            title: "Layar Antrian Sedang Disembunyikan",
-            summary: "Tampilan antrian di TV ruang tunggu sedang dalam keadaan mati.",
-            steps: &[
-                "1. Klik 'Tampilkan Lagi' di bawah agar antrian muncul kembali di TV.",
-                "2. Jika posisi layar tadi salah, klik 'Pengaturan' untuk memilih TV yang benar.",
-                "3. Pesan ini otomatis hilang setelah antrian tampil kembali di TV.",
-            ],
-            primary_btn_label: "Tampilkan Lagi",
-            primary_action: AlertPrimaryAction::EnableDisplay,
-        }),
-        DisplayStateKind::NoUrl => Some(AlertSpec {
-            tone: AlertTone::Warning,
-            badge: "BELUM DIATUR",
-            title: "Alamat Antrian Belum Diisi",
-            summary: "Tampilan antrian belum bisa muncul karena alamat halaman belum diatur.",
-            steps: &[
-                "1. Klik tombol 'Buka Pengaturan' di bawah.",
-                "2. Masukkan alamat halaman antrian kantor pada kolom yang tersedia.",
-                "3. Klik 'Simpan & Terapkan' agar antrian langsung muncul di TV.",
-            ],
-            primary_btn_label: "Buka Pengaturan",
-            primary_action: AlertPrimaryAction::OpenSettings,
-        }),
-        DisplayStateKind::BrowserMissing => Some(AlertSpec {
-            tone: AlertTone::Error,
-            badge: "PERLU PERBAIKAN",
-            title: "Aplikasi Penampil Antrian Bermasalah",
-            summary: "Tampilan antrian tidak bisa dibuka di komputer ini.",
-            steps: &[
-                "1. Klik tombol 'Coba Lagi' di bawah untuk mencoba membuka ulang.",
-                "2. Pastikan aplikasi browser (Chrome / Edge) sudah terpasang di komputer ini.",
-                "3. Jika masih gagal, klik 'Pengaturan' atau hubungi tim IT untuk bantuan.",
-            ],
-            primary_btn_label: "Coba Lagi",
-            primary_action: AlertPrimaryAction::ReloadDisplay,
-        }),
-    }
-}
+use DisplayStateKind::BrowserMissing as DisplayUnavailable;
+include!("../../src/alert_card.rs");
 
 struct AlertWindowData {
     host_hwnd: HWND,
@@ -216,25 +65,6 @@ struct AlertWindowData {
     drag_offset_y: i32,
     rc_btn_corner: RECT,
     rc_btn_primary: RECT,
-    rc_btn_settings: RECT,
-}
-
-#[derive(Clone, Copy)]
-struct CardLayout {
-    dpi: i32,
-    card_w: i32,
-    card_h: i32,
-    strip_rc: RECT,
-    badge_rc: RECT,
-    btn_corner_rc: RECT,
-    title_rc: RECT,
-    summary_rc: RECT,
-    box_rc: RECT,
-    box_hdr_rc: RECT,
-    steps_rc: RECT,
-    btn_primary_rc: RECT,
-    btn_settings_rc: Option<RECT>,
-    note_rc: RECT,
 }
 
 fn scale_dpi(px: i32, dpi: i32) -> i32 {
@@ -258,24 +88,25 @@ fn current_system_dpi() -> i32 {
 }
 
 fn primary_work_area() -> RECT {
+    primary_monitor_bounds().1
+}
+
+fn primary_monitor_bounds() -> (RECT, RECT) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(hmon, &mut mi) != 0 {
-            return mi.rcWork;
+            return (mi.rcMonitor, mi.rcWork);
         }
     }
-    RECT {
-        left: 0,
-        top: 0,
-        right: 1280,
-        bottom: 720,
-    }
+    let fallback = rect(0, 0, 1280, 720);
+    (fallback, fallback)
 }
 
 fn compute_corner_pos(work: RECT, corner: AlertCorner, w: i32, h: i32, margin: i32) -> (i32, i32) {
     let x = match corner {
+        AlertCorner::TopCenter => work.left + (work.right - work.left - w) / 2,
         AlertCorner::BottomRight | AlertCorner::TopRight => {
             (work.right - w - margin).max(work.left + margin)
         }
@@ -285,7 +116,7 @@ fn compute_corner_pos(work: RECT, corner: AlertCorner, w: i32, h: i32, margin: i
         AlertCorner::BottomRight | AlertCorner::BottomLeft => {
             (work.bottom - h - margin).max(work.top + margin)
         }
-        AlertCorner::TopLeft | AlertCorner::TopRight => work.top + margin,
+        AlertCorner::TopCenter | AlertCorner::TopLeft | AlertCorner::TopRight => work.top + margin,
     };
     (x, y)
 }
@@ -339,136 +170,7 @@ unsafe fn measure_wrapped_height(hdc: HDC, font: HFONT, text: &str, width: i32) 
     h.max(rc.bottom - rc.top).max(1)
 }
 
-unsafe fn compute_card_layout(hdc: HDC, spec: &AlertSpec, dpi: i32, work: RECT) -> CardLayout {
-    let s = |px: i32| scale_dpi(px, dpi);
-    let margin = s(BASE_EDGE_MARGIN);
-    let avail_w = (work.right - work.left - 2 * margin).max(s(320));
-    let card_w = s(BASE_CARD_WIDTH).min(avail_w);
-    let pad = s(14);
-    let box_pad = s(10);
-
-    let face_w = to_wide_null("Segoe UI");
-    let f_title = make_scaled_font(&face_w, 16, dpi, FW_BOLD as i32);
-    let f_body = make_scaled_font(&face_w, 13, dpi, FW_NORMAL as i32);
-
-    let inner_w = (card_w - 2 * pad).max(s(220));
-    let steps_w = (inner_w - 2 * box_pad).max(s(200));
-
-    let title_h = measure_wrapped_height(hdc, f_title, spec.title, inner_w).max(s(22));
-    let summary_h = measure_wrapped_height(hdc, f_body, spec.summary, inner_w).max(s(18));
-    let steps_joined = spec.steps.join("\r\n");
-    let steps_h = measure_wrapped_height(hdc, f_body, &steps_joined, steps_w).max(s(54));
-
-    DeleteObject(f_title);
-    DeleteObject(f_body);
-
-    let strip_rc = RECT {
-        left: 2,
-        top: 2,
-        right: card_w - 2,
-        bottom: s(7).max(5),
-    };
-    let badge_rc = RECT {
-        left: pad,
-        top: s(14),
-        right: pad + s(176),
-        bottom: s(36),
-    };
-    let btn_corner_rc = RECT {
-        left: card_w - pad - s(102),
-        top: s(13),
-        right: card_w - pad,
-        bottom: s(37),
-    };
-
-    let title_top = s(43);
-    let title_rc = RECT {
-        left: pad,
-        top: title_top,
-        right: card_w - pad,
-        bottom: title_top + title_h,
-    };
-
-    let summary_top = title_rc.bottom + s(4);
-    let summary_rc = RECT {
-        left: pad,
-        top: summary_top,
-        right: card_w - pad,
-        bottom: summary_top + summary_h,
-    };
-
-    let box_top = summary_rc.bottom + s(10);
-    let box_hdr_rc = RECT {
-        left: pad + box_pad,
-        top: box_top + s(8),
-        right: card_w - pad - box_pad,
-        bottom: box_top + s(26),
-    };
-    let steps_top = box_hdr_rc.bottom + s(4);
-    let steps_rc = RECT {
-        left: pad + box_pad,
-        top: steps_top,
-        right: card_w - pad - box_pad,
-        bottom: steps_top + steps_h + s(2),
-    };
-    let box_rc = RECT {
-        left: pad,
-        top: box_top,
-        right: card_w - pad,
-        bottom: steps_rc.bottom + s(10),
-    };
-
-    let btn_top = box_rc.bottom + s(12);
-    let btn_bottom = btn_top + s(32);
-    let btn_primary_rc = RECT {
-        left: pad,
-        top: btn_top,
-        right: pad + s(156),
-        bottom: btn_bottom,
-    };
-
-    let (btn_settings_rc, note_left) = if spec.primary_action == AlertPrimaryAction::OpenSettings {
-        (None, btn_primary_rc.right + s(12))
-    } else {
-        let rc_set = RECT {
-            left: btn_primary_rc.right + s(10),
-            top: btn_top,
-            right: btn_primary_rc.right + s(122),
-            bottom: btn_bottom,
-        };
-        (Some(rc_set), rc_set.right + s(8))
-    };
-
-    let note_rc = RECT {
-        left: note_left,
-        top: btn_top + s(2),
-        right: card_w - pad,
-        bottom: btn_bottom,
-    };
-
-    let max_h = (work.bottom - work.top - 2 * margin).max(s(BASE_CARD_MIN_HEIGHT));
-    let card_h = (btn_bottom + s(14)).min(max_h);
-
-    CardLayout {
-        dpi,
-        card_w,
-        card_h,
-        strip_rc,
-        badge_rc,
-        btn_corner_rc,
-        title_rc,
-        summary_rc,
-        box_rc,
-        box_hdr_rc,
-        steps_rc,
-        btn_primary_rc,
-        btn_settings_rc,
-        note_rc,
-    }
-}
-
-fn measure_card_dimensions(spec: &AlertSpec, work: RECT) -> (i32, i32, i32) {
-    let dpi = current_system_dpi();
+fn measure_card_at_dpi(spec: &AlertSpec, work: RECT, dpi: i32) -> (i32, i32, i32) {
     unsafe {
         let hdc = GetDC(0);
         if hdc == 0 {
@@ -510,7 +212,7 @@ impl PrimaryAlertWindow {
         let work = primary_work_area();
         let (x, y) = compute_corner_pos(
             work,
-            AlertCorner::BottomRight,
+            AlertCorner::TopCenter,
             init_w,
             init_h,
             scale_dpi(BASE_EDGE_MARGIN, dpi),
@@ -538,7 +240,7 @@ impl PrimaryAlertWindow {
             let data = Box::into_raw(Box::new(AlertWindowData {
                 host_hwnd,
                 spec: None,
-                corner: AlertCorner::BottomRight,
+                corner: AlertCorner::TopCenter,
                 custom_pos: None,
                 dpi,
                 card_w: init_w,
@@ -548,7 +250,6 @@ impl PrimaryAlertWindow {
                 drag_offset_y: 0,
                 rc_btn_corner: zero_rc,
                 rc_btn_primary: zero_rc,
-                rc_btn_settings: zero_rc,
             }));
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
@@ -574,13 +275,19 @@ impl PrimaryAlertWindow {
         let changed = self.last_spec.as_ref() != Some(&new_spec);
         self.last_spec = Some(new_spec.clone());
 
-        let work = primary_work_area();
-        let (dpi, card_w, card_h) = measure_card_dimensions(&new_spec, work);
+        let (monitor, work) = primary_monitor_bounds();
+        let dpi = alert_layout_dpi(current_system_dpi(), monitor);
+        let (dpi, card_w, card_h) = measure_card_at_dpi(&new_spec, work, dpi);
 
         let size_changed = unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut AlertWindowData;
             if !ptr.is_null() {
                 let d = &mut *ptr;
+                // A new incident starts at the top center. Keep any manual move while visible.
+                if !self.visible {
+                    d.corner = AlertCorner::TopCenter;
+                    d.custom_pos = None;
+                }
                 let sc = d.card_w != card_w || d.card_h != card_h || d.dpi != dpi;
                 d.dpi = dpi;
                 d.card_w = card_w;
@@ -639,7 +346,7 @@ impl PrimaryAlertWindow {
         if self.hwnd == 0 {
             return;
         }
-        let work = primary_work_area();
+        let (monitor, work) = primary_monitor_bounds();
         let (x, y, w, h) = unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut AlertWindowData;
             if !ptr.is_null() {
@@ -648,7 +355,8 @@ impl PrimaryAlertWindow {
                     return;
                 }
                 if let Some(ref spec) = d.spec {
-                    let (dpi, cw, ch) = measure_card_dimensions(spec, work);
+                    let dpi = alert_layout_dpi(current_system_dpi(), monitor);
+                    let (dpi, cw, ch) = measure_card_at_dpi(spec, work, dpi);
                     d.dpi = dpi;
                     d.card_w = cw;
                     d.card_h = ch;
@@ -668,7 +376,7 @@ impl PrimaryAlertWindow {
                 let ch = scale_dpi(BASE_CARD_MIN_HEIGHT + 60, dpi);
                 let (nx, ny) = compute_corner_pos(
                     work,
-                    AlertCorner::BottomRight,
+                    AlertCorner::TopCenter,
                     cw,
                     ch,
                     scale_dpi(BASE_EDGE_MARGIN, dpi),
@@ -763,14 +471,10 @@ unsafe extern "system" fn alert_wnd_proc(
                             AlertPrimaryAction::RescanScreens => 1usize,
                             AlertPrimaryAction::ReloadDisplay => 2usize,
                             AlertPrimaryAction::EnableDisplay => 3usize,
-                            AlertPrimaryAction::OpenSettings => 4usize,
+                            AlertPrimaryAction::InformOnly => return 0,
                         };
                         PostMessageW(d.host_hwnd, WM_ALERT_PRIMARY_ACTION, code, 0);
                     }
-                    return 0;
-                }
-                if pt_in_rect(&d.rc_btn_settings, x, y) {
-                    PostMessageW(d.host_hwnd, WM_ALERT_OPEN_SETTINGS, 0, 0);
                     return 0;
                 }
                 let mut wr: RECT = zeroed();
@@ -861,206 +565,30 @@ unsafe extern "system" fn alert_wnd_proc(
     }
 }
 
-unsafe fn paint_alert_card(hdc: HDC, rc: RECT, spec: &AlertSpec, d: &mut AlertWindowData) {
-    let work = primary_work_area();
-    let layout = compute_card_layout(hdc, spec, d.dpi, work);
+const BOLD_WEIGHT: i32 = FW_BOLD as i32;
+const SEMIBOLD_WEIGHT: i32 = FW_SEMIBOLD as i32;
+const NORMAL_WEIGHT: i32 = FW_NORMAL as i32;
+fn color(rgb: u32) -> u32 {
+    rgb.swap_bytes() >> 8
+}
 
-    let (accent_col, badge_bg_col, badge_fg_col, primary_btn_bg): (u32, u32, u32, u32) =
-        match spec.tone {
-            AlertTone::Error => (0x0044_44EF, 0x001B_1B7F, 0x00CA_CAFE, 0x0026_26DC),
-            AlertTone::Warning => (0x000B_9EF5, 0x0003_2A5C, 0x0024_BFFB, 0x0006_77D9),
-        };
+unsafe fn dispose_font(font: HFONT) {
+    let _ = DeleteObject(font);
+}
 
-    let bg_brush = CreateSolidBrush(0x002A_170F);
-    FillRect(hdc, &rc, bg_brush);
-    DeleteObject(bg_brush);
+unsafe fn fill(hdc: HDC, rc: RECT, bg: u32) {
+    let brush = CreateSolidBrush(bg);
+    FillRect(hdc, &rc, brush);
+    let _ = DeleteObject(brush);
+}
 
-    let border_w = scale_dpi(2, layout.dpi).max(2);
-    let corner_r = scale_dpi(10, layout.dpi);
-    let border_pen = CreatePen(PS_SOLID, border_w, accent_col);
-    let inner_brush = CreateSolidBrush(0x002A_170F);
-    let old_pen = SelectObject(hdc, border_pen);
-    let old_brush = SelectObject(hdc, inner_brush);
-    RoundRect(
-        hdc,
-        rc.left + 1,
-        rc.top + 1,
-        rc.right - 1,
-        rc.bottom - 1,
-        corner_r,
-        corner_r,
-    );
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    DeleteObject(border_pen);
-    DeleteObject(inner_brush);
-
-    let strip_brush = CreateSolidBrush(accent_col);
-    FillRect(hdc, &layout.strip_rc, strip_brush);
-    DeleteObject(strip_brush);
-
+unsafe fn text_block(hdc: HDC, mut rc: RECT, font: HFONT, fg: u32, text: &str) {
     SetBkMode(hdc, TRANSPARENT as i32);
-    let face = to_wide_null("Segoe UI");
-    let f_badge = make_scaled_font(&face, 11, layout.dpi, FW_BOLD as i32);
-    let f_title = make_scaled_font(&face, 16, layout.dpi, FW_BOLD as i32);
-    let f_body = make_scaled_font(&face, 13, layout.dpi, FW_NORMAL as i32);
-    let f_btn = make_scaled_font(&face, 12, layout.dpi, FW_SEMIBOLD as i32);
-
-    let b_brush = CreateSolidBrush(badge_bg_col);
-    let b_pen = CreatePen(PS_SOLID, 1, accent_col);
-    let op = SelectObject(hdc, b_pen);
-    let ob = SelectObject(hdc, b_brush);
-    RoundRect(
-        hdc,
-        layout.badge_rc.left,
-        layout.badge_rc.top,
-        layout.badge_rc.right,
-        layout.badge_rc.bottom,
-        corner_r,
-        corner_r,
-    );
-    SelectObject(hdc, op);
-    SelectObject(hdc, ob);
-    DeleteObject(b_brush);
-    DeleteObject(b_pen);
-
-    let old_f = SelectObject(hdc, f_badge);
-    SetTextColor(hdc, badge_fg_col);
-    let badge_w = to_wide_null(spec.badge);
-    let mut badge_txt_rc = layout.badge_rc;
-    DrawTextW(
-        hdc,
-        badge_w.as_ptr(),
-        (badge_w.len() - 1) as i32,
-        &mut badge_txt_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-
-    let box_r = scale_dpi(8, layout.dpi);
-    d.rc_btn_corner = layout.btn_corner_rc;
-    draw_rounded_button(
-        hdc,
-        d.rc_btn_corner,
-        0x003B_291E,
-        0x0069_5547,
-        0x00F0_E8E2,
-        f_btn,
-        "Pindah Pojok",
-        box_r,
-    );
-
-    SelectObject(hdc, f_title);
-    SetTextColor(hdc, 0x00FC_FAF8);
-    let mut title_rc = layout.title_rc;
-    let title_w = to_wide_null(spec.title);
-    DrawTextW(
-        hdc,
-        title_w.as_ptr(),
-        (title_w.len() - 1) as i32,
-        &mut title_rc,
-        DT_LEFT | DT_WORDBREAK,
-    );
-
-    SelectObject(hdc, f_body);
-    SetTextColor(hdc, 0x00E1_D5CB);
-    let mut sum_rc = layout.summary_rc;
-    let sum_w = to_wide_null(spec.summary);
-    DrawTextW(
-        hdc,
-        sum_w.as_ptr(),
-        (sum_w.len() - 1) as i32,
-        &mut sum_rc,
-        DT_LEFT | DT_WORDBREAK,
-    );
-
-    let box_brush = CreateSolidBrush(0x001D_110A);
-    let box_pen = CreatePen(PS_SOLID, 1, 0x0055_4133);
-    let op2 = SelectObject(hdc, box_pen);
-    let ob2 = SelectObject(hdc, box_brush);
-    RoundRect(
-        hdc,
-        layout.box_rc.left,
-        layout.box_rc.top,
-        layout.box_rc.right,
-        layout.box_rc.bottom,
-        box_r,
-        box_r,
-    );
-    SelectObject(hdc, op2);
-    SelectObject(hdc, ob2);
-    DeleteObject(box_brush);
-    DeleteObject(box_pen);
-
-    SelectObject(hdc, f_badge);
-    SetTextColor(hdc, 0x00F8_BD38);
-    let mut hdr_rc = layout.box_hdr_rc;
-    let hdr_w = to_wide_null("Cara Mengatasi:");
-    DrawTextW(
-        hdc,
-        hdr_w.as_ptr(),
-        (hdr_w.len() - 1) as i32,
-        &mut hdr_rc,
-        DT_LEFT | DT_SINGLELINE,
-    );
-
-    SelectObject(hdc, f_body);
-    SetTextColor(hdc, 0x00F0_E8E2);
-    let steps_joined = spec.steps.join("\r\n");
-    let mut steps_rc = layout.steps_rc;
-    let steps_w = to_wide_null(&steps_joined);
-    DrawTextW(
-        hdc,
-        steps_w.as_ptr(),
-        (steps_w.len() - 1) as i32,
-        &mut steps_rc,
-        DT_LEFT | DT_WORDBREAK,
-    );
-
-    d.rc_btn_primary = layout.btn_primary_rc;
-    draw_rounded_button(
-        hdc,
-        d.rc_btn_primary,
-        primary_btn_bg,
-        accent_col,
-        0x00FF_FFFF,
-        f_btn,
-        spec.primary_btn_label,
-        box_r,
-    );
-
-    if let Some(rc_set) = layout.btn_settings_rc {
-        d.rc_btn_settings = rc_set;
-        draw_rounded_button(
-            hdc,
-            d.rc_btn_settings,
-            0x003B_291E,
-            0x0069_5547,
-            0x00FC_FAF8,
-            f_btn,
-            "Pengaturan",
-            box_r,
-        );
-    } else {
-        d.rc_btn_settings = zeroed();
-    }
-
-    SelectObject(hdc, f_badge);
-    SetTextColor(hdc, 0x00B8_A394);
-    let mut note_rc = layout.note_rc;
-    let note_w = to_wide_null("Hilang otomatis\r\nsaat TV normal");
-    DrawTextW(
-        hdc,
-        note_w.as_ptr(),
-        (note_w.len() - 1) as i32,
-        &mut note_rc,
-        DT_CENTER | DT_WORDBREAK,
-    );
-
-    SelectObject(hdc, old_f);
-    DeleteObject(f_badge);
-    DeleteObject(f_title);
-    DeleteObject(f_body);
-    DeleteObject(f_btn);
+    let old = SelectObject(hdc, font);
+    SetTextColor(hdc, fg);
+    let wide = to_wide_null(text);
+    DrawTextW(hdc, wide.as_ptr(), (wide.len() - 1) as i32, &mut rc, DT_LEFT | DT_WORDBREAK);
+    SelectObject(hdc, old);
 }
 
 unsafe fn draw_rounded_button(
@@ -1083,6 +611,7 @@ unsafe fn draw_rounded_button(
     DeleteObject(br);
     DeleteObject(pen);
 
+    SetBkMode(hdc, TRANSPARENT as i32);
     let of = SelectObject(hdc, font);
     SetTextColor(hdc, fg);
     let w = to_wide_null(label);
@@ -1102,61 +631,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_alert_hides_when_active_healthy_or_short_loading() {
-        assert!(select_alert_spec(DisplayStateKind::Active, false, true, None, false).is_none());
-        assert!(select_alert_spec(DisplayStateKind::WaitingForSecondScreen, true, true, None, false).is_none());
-        assert!(select_alert_spec(DisplayStateKind::Connecting, false, false, Some(20), false).is_none());
-        assert!(select_alert_spec(DisplayStateKind::Connecting, false, true, Some(4), false).is_none());
+    fn legacy_alert_hides_when_active_healthy_or_loading() {
+        assert!(select_alert_spec(DisplayStateKind::Active, false, true, false).is_none());
+        assert!(select_alert_spec(DisplayStateKind::WaitingForSecondScreen, true, true, false).is_none());
+        assert!(select_alert_spec(DisplayStateKind::Connecting, false, false, false).is_none());
+        assert!(select_alert_spec(DisplayStateKind::Connecting, false, true, false).is_none());
     }
 
     #[test]
     fn legacy_alert_shows_non_technical_guidance_for_all_disruptions() {
         let cases = [
-            select_alert_spec(DisplayStateKind::WaitingForSecondScreen, false, true, None, false),
-            select_alert_spec(DisplayStateKind::Reconnecting, false, true, None, false),
-            select_alert_spec(DisplayStateKind::BrowserMissing, false, true, None, false),
-            select_alert_spec(DisplayStateKind::Hidden, false, true, None, false),
-            select_alert_spec(DisplayStateKind::NoUrl, false, true, None, false),
-            select_alert_spec(DisplayStateKind::Connecting, false, true, Some(5), false),
-            select_alert_spec(DisplayStateKind::Active, false, true, None, true),
+            select_alert_spec(DisplayStateKind::WaitingForSecondScreen, false, true, false),
+            select_alert_spec(DisplayStateKind::Reconnecting, false, true, false),
+            select_alert_spec(DisplayStateKind::BrowserMissing, false, true, false),
+            select_alert_spec(DisplayStateKind::Hidden, false, true, false),
+            select_alert_spec(DisplayStateKind::NoUrl, false, true, false),
+            select_alert_spec(DisplayStateKind::Active, false, true, true),
         ];
         for spec_opt in cases {
             let spec = spec_opt.expect("Alert seharusnya tampil untuk gangguan ini");
-            let lower = format!("{} {} {}", spec.title, spec.summary, spec.steps.join(" ")).to_lowercase();
+            let lower = format!("{} {}", spec.title, spec.summary).to_lowercase();
+            assert!(lower.contains("tv"));
+            assert!(!lower.contains("server"));
             assert!(!lower.contains("ajax"));
             assert!(!lower.contains("http 5"));
         }
     }
 
     #[test]
-    fn legacy_dynamic_layout_fits_all_steps_and_avoids_duplicate_settings_button() {
+    fn legacy_dynamic_layout_fits_all_messages_without_settings() {
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
         let all_specs = [
-            select_alert_spec(DisplayStateKind::WaitingForSecondScreen, false, true, None, false).unwrap(),
-            select_alert_spec(DisplayStateKind::Reconnecting, false, true, None, false).unwrap(),
-            select_alert_spec(DisplayStateKind::BrowserMissing, false, true, None, false).unwrap(),
-            select_alert_spec(DisplayStateKind::Hidden, false, true, None, false).unwrap(),
-            select_alert_spec(DisplayStateKind::NoUrl, false, true, None, false).unwrap(),
-            select_alert_spec(DisplayStateKind::Connecting, false, true, Some(5), false).unwrap(),
-            select_alert_spec(DisplayStateKind::Active, false, true, None, true).unwrap(),
+            select_alert_spec(DisplayStateKind::WaitingForSecondScreen, false, true, false).unwrap(),
+            select_alert_spec(DisplayStateKind::Reconnecting, false, true, false).unwrap(),
+            select_alert_spec(DisplayStateKind::BrowserMissing, false, true, false).unwrap(),
+            select_alert_spec(DisplayStateKind::Hidden, false, true, false).unwrap(),
+            select_alert_spec(DisplayStateKind::NoUrl, false, true, false).unwrap(),
+            select_alert_spec(DisplayStateKind::Active, false, true, true).unwrap(),
         ];
 
         unsafe {
             let hdc = GetDC(0);
             if hdc != 0 {
-                for dpi in [96, 120, 144] {
+                for dpi in [96, 120, 144, 192] {
                     for spec in &all_specs {
                         let layout = compute_card_layout(hdc, spec, dpi, work);
-                        assert!(layout.card_w >= scale_dpi(320, dpi));
+                        assert_eq!(layout.card_w, scale_dpi(348, dpi));
+                        assert!(layout.card_h <= scale_dpi(170, dpi));
                         assert!(layout.title_rc.bottom < layout.summary_rc.top);
-                        assert!(layout.summary_rc.bottom < layout.box_rc.top);
-                        assert!(layout.steps_rc.bottom < layout.box_rc.bottom);
-                        assert!(layout.box_rc.bottom < layout.btn_primary_rc.top);
-                        assert!(layout.btn_primary_rc.bottom < layout.card_h);
-                        if spec.primary_action == AlertPrimaryAction::OpenSettings {
-                            assert!(layout.btn_settings_rc.is_none());
+                        if spec.primary_action == AlertPrimaryAction::InformOnly {
+                            assert_eq!(layout.btn_primary_rc.right, 0);
+                            assert!(layout.summary_rc.bottom < layout.card_h);
                         } else {
-                            assert!(layout.btn_settings_rc.is_some());
+                            assert!(layout.summary_rc.bottom < layout.btn_primary_rc.top);
+                            assert!(layout.btn_primary_rc.bottom < layout.card_h);
+                            assert_eq!(layout.btn_primary_rc.right, layout.summary_rc.right);
                         }
                     }
                 }

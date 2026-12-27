@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::alert_wnd::{
-    select_alert_spec, PrimaryAlertWindow, WM_ALERT_OPEN_SETTINGS, WM_ALERT_PRIMARY_ACTION,
+    select_alert_spec, PrimaryAlertWindow, WM_ALERT_PRIMARY_ACTION,
 };
 use crate::autostart::{to_wide_null, SingleInstanceGuard};
 use crate::browser::{apply_prevent_sleep, detect_browser, BrowserDisplay};
@@ -56,7 +56,7 @@ const TIMER_DISPLAY_DEBOUNCE: usize = 2;
 const TIMER_WATCHDOG: usize = 3;
 const TIMER_RECONNECT: usize = 4;
 const TIMER_READY_ACK: usize = 5;
-const TIMER_SLOW_LOAD_CHECK: usize = 6;
+const TIMER_INITIAL_HEALTH_CHECK: usize = 6;
 
 /// Batas waktu tunggu probe jaringan awal sebelum beralih ke state `Reconnecting`,
 /// agar readiness ACK untuk updater (< 15 dtk) tidak pernah gagal hanya karena server LAN lambat.
@@ -124,12 +124,12 @@ impl LegacyHost {
                 self.connecting_since = Some(Instant::now());
             }
             unsafe {
-                SetTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK, 1000, None);
+                SetTimer(self.hwnd, TIMER_INITIAL_HEALTH_CHECK, 1000, None);
             }
         } else {
             self.connecting_since = None;
             unsafe {
-                KillTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK);
+                KillTimer(self.hwnd, TIMER_INITIAL_HEALTH_CHECK);
             }
         }
 
@@ -146,12 +146,10 @@ impl LegacyHost {
             self.alert.hide();
             return;
         }
-        let elapsed = self.connecting_since.map(|t| t.elapsed().as_secs());
         let spec = select_alert_spec(
             self.status_kind,
             self.preview_on_primary,
             self.startup_ready,
-            elapsed,
             self.server_degraded_reason.is_some(),
         );
         self.alert.update(spec);
@@ -166,7 +164,6 @@ impl LegacyHost {
                 let _ = self.config.save();
                 self.sync_display(true, true);
             }
-            4 => self.open_settings(),
             _ => {}
         }
     }
@@ -660,7 +657,7 @@ impl LegacyHost {
             KillTimer(self.hwnd, TIMER_DISPLAY_DEBOUNCE);
             KillTimer(self.hwnd, TIMER_WATCHDOG);
             KillTimer(self.hwnd, TIMER_READY_ACK);
-            KillTimer(self.hwnd, TIMER_SLOW_LOAD_CHECK);
+            KillTimer(self.hwnd, TIMER_INITIAL_HEALTH_CHECK);
         }
         self.health.stop();
         self.alert.destroy();
@@ -991,10 +988,6 @@ unsafe extern "system" fn host_wnd_proc(
                 host.handle_alert_primary_action(wparam);
                 0
             }
-            WM_ALERT_OPEN_SETTINGS => {
-                host.open_settings();
-                0
-            }
             WM_SETTINGS_APPLIED => {
                 host.config = AppConfig::load();
                 logger::info(&format!(
@@ -1103,7 +1096,7 @@ unsafe extern "system" fn host_wnd_proc(
                         KillTimer(hwnd, TIMER_READY_ACK);
                         host.try_emit_ready_ack();
                     }
-                    TIMER_SLOW_LOAD_CHECK => {
+                    TIMER_INITIAL_HEALTH_CHECK => {
                         // Batas waktu keseluruhan pemeriksaan awal (<= 9 dtk): bila probe awal masih
                         // tertahan di `Checking`, alihkan ke `Reconnecting` agar ACK updater tidak timeout!
                         let timed_out_initial = host.status_kind == DisplayStateKind::Connecting
@@ -1129,8 +1122,6 @@ unsafe extern "system" fn host_wnd_proc(
                                     "Server belum merespons dalam batas waktu awal",
                                 );
                             }
-                        } else {
-                            host.sync_primary_alert();
                         }
                     }
                     _ => {}
