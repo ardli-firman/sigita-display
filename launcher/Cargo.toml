@@ -1,6 +1,6 @@
 [package]
 name = "sigita-display-universal"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "Sigita Display Universal — Single .exe otomatis memilih GPUI Kit (Win 10/11) atau Native Win32 (Win 7/10 awal)"
 
