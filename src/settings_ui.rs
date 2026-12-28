@@ -29,14 +29,14 @@ pub fn run_settings_window() {
         .run(|cx| {
             gpui_kit::init(cx);
 
-            let bounds = Bounds::centered(None, size(px(780.0), px(740.0)), cx);
+            let bounds = Bounds::centered(None, size(px(820.0), px(760.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SETTINGS_WINDOW_TITLE.into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(660.0), px(580.0))),
+                window_min_size: Some(size(px(700.0), px(600.0))),
                 ..Default::default()
             };
 
@@ -66,6 +66,14 @@ struct ModalNotice {
     pending_preview_emergency_gen: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct ToastNotice {
+    id: u64,
+    tone: ModalTone,
+    title: String,
+    message: String,
+}
+
 struct SettingsView {
     config: AppConfig,
     monitors: Vec<MonitorInfo>,
@@ -73,9 +81,11 @@ struct SettingsView {
     url_input: Entity<InputState>,
     health_url_input: Entity<InputState>,
     log_preview: String,
-    feedback: Option<(bool, String)>, // (is_error, message)
+    toast: Option<ToastNotice>,
+    toast_seq: u64,
     modal: Option<ModalNotice>,
     modal_focus: FocusHandle,
+    pending_modal_focus: bool,
     confirm_uninstall: bool,
 }
 
@@ -167,11 +177,46 @@ impl SettingsView {
             url_input,
             health_url_input,
             log_preview,
-            feedback: None,
+            toast: None,
+            toast_seq: 0,
             modal: initial_modal,
             modal_focus,
+            pending_modal_focus: false,
             confirm_uninstall: false,
         }
+    }
+
+    fn show_toast(
+        &mut self,
+        tone: ModalTone,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let toast_id = self.toast_seq;
+        self.toast = Some(ToastNotice {
+            id: toast_id,
+            tone,
+            title: title.into(),
+            message: message.into(),
+        });
+        // Auto-dismiss hanya untuk Info/Success agar peringatan & error tetap terbaca sampai ditutup.
+        if matches!(tone, ModalTone::Success | ModalTone::Info) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(4500))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.toast.as_ref().map(|t| t.id) == Some(toast_id) {
+                        view.toast = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn show_modal(
@@ -182,18 +227,20 @@ impl SettingsView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let msg = message.into();
-        let is_err = matches!(tone, ModalTone::Error | ModalTone::Warning);
-        self.feedback = Some((is_err, msg.clone()));
+        // Bersihkan toast saat modal muncul agar tidak pernah bertumpuk dua notifikasi sekaligus.
+        self.toast = None;
         self.modal = Some(ModalNotice {
             tone,
             title: title.into(),
-            message: msg,
+            message: message.into(),
             confirm_preview: false,
             pending_preview_emergency_gen: None,
         });
         if let Some(w) = window {
             w.focus(&self.modal_focus, cx);
+            self.pending_modal_focus = false;
+        } else {
+            self.pending_modal_focus = true;
         }
         cx.notify();
     }
@@ -239,87 +286,80 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn refresh_monitors_and_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_monitors_and_status(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.monitors = enumerate_monitors();
         self.status = fetch_live_status();
         self.config.display_enabled = self.status.display_enabled;
         self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
         let count = self.monitors.len();
-        self.show_modal(
+        self.show_toast(
             ModalTone::Info,
             "Scan Monitor Selesai",
             format!("{count} layar aktif terdeteksi & status live telah diperbarui."),
-            Some(window),
             cx,
         );
     }
 
-    fn refresh_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_logs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-        self.show_modal(
+        self.show_toast(
             ModalTone::Info,
             "Log Diperbarui",
             "Menampilkan catatan log terbaru dari Host Sigita Display.",
-            Some(window),
             cx,
         );
     }
 
-    fn open_logs_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_logs_folder(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let _ = app_info::ensure_app_dirs();
         let dir = app_info::logs_dir();
         match Command::new("explorer.exe").arg(&dir).spawn() {
-            Ok(_) => self.show_modal(
+            Ok(_) => self.show_toast(
                 ModalTone::Info,
                 "Folder Log Dibuka",
-                format!("File Explorer dibuka di:\n{}", dir.display()),
-                Some(window),
+                format!("File Explorer dibuka di {}", dir.display()),
                 cx,
             ),
-            Err(e) => self.show_modal(
+            Err(e) => self.show_toast(
                 ModalTone::Error,
                 "Gagal Membuka Folder Log",
                 format!("Tidak dapat membuka Explorer ({e}). Path: {}", dir.display()),
-                Some(window),
                 cx,
             ),
         }
     }
 
-    fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_logs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         match app_info::clear_host_logs() {
             Ok(()) => {
                 self.log_preview = "Log dibersihkan.".to_string();
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Success,
                     "Log Dibersihkan",
                     "Catatan log debug berhasil dikosongkan.",
-                    Some(window),
                     cx,
                 );
             }
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Gagal Membersihkan Log",
                     format!("Tidak dapat mengosongkan file log: {e}"),
-                    Some(window),
                     cx,
                 );
             }
         }
     }
 
-    fn save_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_and_apply(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let raw_url = self.url_input.read(cx).value().to_string();
         let normalized_url = match normalize_and_validate_url(&raw_url) {
             Ok(u) => u,
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "URL Website Tidak Valid",
                     e.to_string(),
-                    Some(window),
                     cx,
                 );
                 return;
@@ -330,11 +370,10 @@ impl SettingsView {
         let normalized_health = match normalize_optional_url(&raw_health) {
             Ok(u) => u,
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "URL Cek Data/API Tidak Valid",
                     e.to_string(),
-                    Some(window),
                     cx,
                 );
                 return;
@@ -345,11 +384,10 @@ impl SettingsView {
         self.config.health_check_url = normalized_health;
 
         if let Err(e) = self.config.save() {
-            self.show_modal(
+            self.show_toast(
                 ModalTone::Error,
                 "Gagal Menyimpan Konfigurasi",
                 format!("Tidak dapat menulis config.json: {e}"),
-                Some(window),
                 cx,
             );
             return;
@@ -364,25 +402,20 @@ impl SettingsView {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 if let Some(err) = autostart_err {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Warning,
-                        "Konfigurasi Diterapkan (Peringatan Auto-Start)",
+                        "Tersimpan (Peringatan Auto-Start)",
                         format!(
-                            "Konfigurasi berhasil disimpan & diterapkan ke layar antrian, tetapi sinkronisasi HKCU Auto-Start gagal ({err}).\nStatus saat ini: {}",
+                            "Konfigurasi diterapkan ke layar antrian, tetapi sinkronisasi HKCU Auto-Start gagal ({err}). Status: {}",
                             self.status.status_text
                         ),
-                        Some(window),
                         cx,
                     );
                 } else {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Success,
                         "Pengaturan Tersimpan & Diterapkan",
-                        format!(
-                            "Konfigurasi berhasil disimpan dan diterapkan ke layar antrian.\nStatus saat ini: {}",
-                            self.status.status_text
-                        ),
-                        Some(window),
+                        format!("Status saat ini: {}", self.status.status_text),
                         cx,
                     );
                 }
@@ -390,53 +423,49 @@ impl SettingsView {
             Err(ipc_err) => {
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
                 let extra = autostart_err
-                    .map(|e| format!("\nPeringatan Auto-Start: {e}"))
+                    .map(|e| format!(" Peringatan Auto-Start: {e}"))
                     .unwrap_or_default();
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Warning,
-                    "Pengaturan Tersimpan (Host Belum Merespons)",
+                    "Tersimpan (Host Belum Merespons)",
                     format!(
-                        "Pengaturan tersimpan di disk, tetapi gagal dikirim ke Host ({ipc_err}). Jalankan Sigita Display di System Tray agar perubahan aktif.{extra}"
+                        "Tersimpan di disk, tetapi gagal dikirim ke Host ({ipc_err}). Jalankan Sigita Display di System Tray.{extra}"
                     ),
-                    Some(window),
                     cx,
                 );
             }
         }
     }
 
-    fn trigger_identify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_identify(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if instance::send_command(&IpcCommand::IdentifyMonitors).is_err() {
             crate::overlay::show_identify_overlays();
         }
-        self.show_modal(
+        self.show_toast(
             ModalTone::Info,
             "Identifikasi Layar Aktif",
-            "Nomor layar, resolusi, dan info adapter GPU ditampilkan di setiap monitor selama 4 detik.",
-            Some(window),
+            "Nomor layar, resolusi, dan info GPU ditampilkan di setiap monitor selama 4 detik.",
             cx,
         );
     }
 
-    fn trigger_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         match instance::send_command(&IpcCommand::ReloadDisplay) {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Success,
                     "Halaman Antrian Dimuat Ulang",
                     "Perintah reload berhasil dikirim ke layar antrian.",
-                    Some(window),
                     cx,
                 );
             }
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Host Tidak Aktif",
                     format!("Tidak dapat memuat ulang halaman karena Host belum berjalan: {e}"),
-                    Some(window),
                     cx,
                 );
             }
@@ -452,11 +481,10 @@ impl SettingsView {
             let normalized_url = match normalize_and_validate_url(&raw_url) {
                 Ok(u) => u,
                 Err(e) => {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Error,
                         "URL Belum Valid untuk Preview",
                         format!("Isi URL website antrian yang valid terlebih dahulu sebelum Preview ({e})."),
-                        Some(window),
                         cx,
                     );
                     return;
@@ -467,11 +495,10 @@ impl SettingsView {
             let normalized_health = match normalize_optional_url(&raw_health) {
                 Ok(u) => u,
                 Err(e) => {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Error,
                         "URL Cek Data/API Tidak Valid",
                         e.to_string(),
-                        Some(window),
                         cx,
                     );
                     return;
@@ -481,11 +508,10 @@ impl SettingsView {
             self.config.queue_url = normalized_url;
             self.config.health_check_url = normalized_health;
             if let Err(e) = self.config.save() {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Gagal Menyimpan Pengaturan",
                     format!("Tidak dapat menyimpan pengaturan sebelum Preview: {e}"),
-                    Some(window),
                     cx,
                 );
                 return;
@@ -496,13 +522,12 @@ impl SettingsView {
 
             // Wajib pastikan Host menerima ApplyConfig sebelum membuka Preview agar tidak tampil URL lama!
             if let Err(ipc_err) = instance::send_command(&IpcCommand::ApplyConfig) {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Gagal Menerapkan Konfigurasi ke Host",
                     format!(
                         "Konfigurasi tersimpan di disk, tetapi gagal diterapkan ke Host ({ipc_err}). Preview dibatalkan agar tidak menampilkan URL/pengaturan lama."
                     ),
-                    Some(window),
                     cx,
                 );
                 return;
@@ -544,7 +569,7 @@ impl SettingsView {
             };
 
             let captured_gen = self.status.emergency_hide_gen;
-            self.feedback = Some((tone == ModalTone::Warning, msg.clone()));
+            self.toast = None;
             self.modal = Some(ModalNotice {
                 tone,
                 title,
@@ -564,27 +589,25 @@ impl SettingsView {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Info,
                     "Preview Layar Utama Dimatikan",
                     "Mode Preview di Layar Utama telah dimatikan.",
-                    Some(window),
                     cx,
                 );
             }
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Gagal Mengubah Mode Preview",
                     format!("Tidak dapat mengirim perintah Preview ke Host: {e}"),
-                    Some(window),
                     cx,
                 );
             }
         }
     }
 
-    fn confirm_launch_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_launch_preview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let expected_gen = self
             .modal
             .as_ref()
@@ -597,25 +620,25 @@ impl SettingsView {
             Ok(_) => {
                 self.status = fetch_live_status();
                 self.log_preview = app_info::read_recent_host_logs(LOG_PREVIEW_LINES);
-                self.feedback = Some((
-                    false,
-                    "Mode Preview di Layar Utama AKTIF.".to_string(),
-                ));
-                cx.notify();
+                self.show_toast(
+                    ModalTone::Success,
+                    "Preview Layar Utama Aktif",
+                    "Tampilan antrian sedang ditampilkan penuh di Layar Utama.",
+                    cx,
+                );
             }
             Err(e) => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Gagal Mengaktifkan Preview",
                     format!("Tidak dapat mengirim perintah Preview ke Host: {e}"),
-                    Some(window),
                     cx,
                 );
             }
         }
     }
 
-    fn trigger_check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_check_update(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
             .ok()
             .map(std::path::PathBuf::from)
@@ -624,37 +647,34 @@ impl SettingsView {
         match target_exe {
             Some(exe) => match Command::new(exe).arg("--check-update").spawn() {
                 Ok(_) => {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Info,
                         "Cek Update Manual Dimulai",
-                        "Aplikasi sedang mengecek rilis terbaru di GitHub secara manual. Dialog hasil akan muncul terpisah tanpa mengganggu layar antrian.",
-                        Some(window),
+                        "Mengecek rilis terbaru di GitHub. Dialog hasil akan muncul terpisah tanpa mengganggu layar antrian.",
                         cx,
                     );
                 }
                 Err(e) => {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Error,
                         "Gagal Membuka Updater",
                         format!("Tidak dapat menjalankan proses updater manual: {e}"),
-                        Some(window),
                         cx,
                     );
                 }
             },
             None => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Warning,
                     "Updater Memerlukan Launcher Universal",
                     "Fitur Cek Update Manual tersedia saat aplikasi dijalankan dari file tunggal sigita-display.exe Universal.",
-                    Some(window),
                     cx,
                 );
             }
         }
     }
 
-    fn launch_confirmed_uninstall(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn launch_confirmed_uninstall(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let target_exe = std::env::var("SIGITA_LAUNCHER_EXE")
             .ok()
             .map(std::path::PathBuf::from)
@@ -667,11 +687,10 @@ impl SettingsView {
                     .args(["--uninstall", "--confirmed"])
                     .spawn()
                 {
-                    self.show_modal(
+                    self.show_toast(
                         ModalTone::Error,
                         "Gagal Memulai Uninstall",
                         format!("Tidak dapat menjalankan proses uninstall: {e}"),
-                        Some(window),
                         cx,
                     );
                     return;
@@ -679,11 +698,10 @@ impl SettingsView {
                 cx.quit();
             }
             None => {
-                self.show_modal(
+                self.show_toast(
                     ModalTone::Error,
                     "Executable Tidak Ditemukan",
                     "Gagal menemukan lokasi file sigita-display.exe untuk uninstall.",
-                    Some(window),
                     cx,
                 );
             }
@@ -693,18 +711,18 @@ impl SettingsView {
     fn status_badge_colors(&self) -> (Hsla, Hsla, &'static str) {
         match self.status.state {
             DisplayStateKind::Active | DisplayStateKind::PreviewPrimary => {
-                (rgb(0x064e3b).into(), rgb(0x34d399).into(), "AKTIF")
+                (rgb(0xd1fae5).into(), rgb(0x065f46).into(), "AKTIF")
             }
             DisplayStateKind::WaitingForSecondScreen
             | DisplayStateKind::Connecting
             | DisplayStateKind::Reconnecting => {
-                (rgb(0x451a03).into(), rgb(0xfbbf24).into(), "MENUNGGU")
+                (rgb(0xfef3c7).into(), rgb(0x92400e).into(), "MENUNGGU")
             }
             DisplayStateKind::WebViewError => {
-                (rgb(0x450a0a).into(), rgb(0xf87171).into(), "ERROR")
+                (rgb(0xfee2e2).into(), rgb(0x991b1b).into(), "ERROR")
             }
             DisplayStateKind::Hidden | DisplayStateKind::NoUrl => {
-                (rgb(0x1e293b).into(), rgb(0x94a3b8).into(), "NONAKTIF")
+                (rgb(0xe2e8f0).into(), rgb(0x334155).into(), "NONAKTIF")
             }
         }
     }
@@ -723,7 +741,13 @@ fn fetch_live_status() -> RuntimeStatus {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_modal_focus {
+            self.pending_modal_focus = false;
+            if self.modal.is_some() {
+                window.focus(&self.modal_focus, cx);
+            }
+        }
         let theme = cx.theme();
         let bg = theme.background;
         let card_bg = theme.secondary;
@@ -747,18 +771,22 @@ impl Render for SettingsView {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px_5()
-                    .py_4()
+                    .py_3p5()
                     .border_b_1()
                     .border_color(border)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_0p5()
                             .child(
                                 div()
                                     .flex()
@@ -772,6 +800,7 @@ impl Render for SettingsView {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_md()
@@ -792,6 +821,7 @@ impl Render for SettingsView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -826,9 +856,12 @@ impl Render for SettingsView {
                 div()
                     .id("settings-scroll")
                     .flex_1()
-                    .overflow_y_scroll()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
                     .px_5()
                     .py_4()
+                    .pb_6()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -847,11 +880,14 @@ impl Render for SettingsView {
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px_2p5()
                                             .py_1()
                                             .rounded_full()
@@ -863,6 +899,8 @@ impl Render for SettingsView {
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
@@ -889,7 +927,7 @@ impl Render for SettingsView {
                                                     el.child(
                                                         div()
                                                             .text_xs()
-                                                            .text_color(rgb(0xf87171))
+                                                            .text_color(rgb(0xdc2626))
                                                             .child(err),
                                                     )
                                                 },
@@ -898,31 +936,12 @@ impl Render for SettingsView {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(muted)
                                     .child(format!("{} layar terdeteksi", self.monitors.len())),
                             ),
                     )
-                    // --- Feedback Banner ---
-                    .when_some(self.feedback.clone(), |el, (is_err, msg)| {
-                        let (fb_bg, fb_fg) = if is_err {
-                            (rgb(0x450a0a), rgb(0xfca5a5))
-                        } else {
-                            (rgb(0x064e3b), rgb(0x6ee7b7))
-                        };
-                        el.child(
-                            div()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(fb_bg)
-                                .text_color(fb_fg)
-                                .text_xs()
-                                .font_medium()
-                                .child(msg),
-                        )
-                    })
                     // --- Section 1: URL Website Antrian ---
                     .child(
                         div()
@@ -971,11 +990,15 @@ impl Render for SettingsView {
                             .gap_3()
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
@@ -994,6 +1017,7 @@ impl Render for SettingsView {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .gap_2()
@@ -1076,17 +1100,17 @@ impl Render for SettingsView {
                                             "SECOND SCREEN"
                                         };
                                         let role_bg = if m.is_primary {
-                                            rgb(0x1e3a5f)
+                                            rgb(0xdbeafe)
                                         } else {
-                                            rgb(0x064e3b)
+                                            rgb(0xd1fae5)
                                         };
                                         let role_fg = if m.is_primary {
-                                            rgb(0x38bdf8)
+                                            rgb(0x1e40af)
                                         } else {
-                                            rgb(0x34d399)
+                                            rgb(0x065f46)
                                         };
                                         let border_col = if selected || is_auto_target {
-                                            rgb(0x0ea5e9).into()
+                                            rgb(0x0284c7).into()
                                         } else {
                                             border
                                         };
@@ -1096,6 +1120,7 @@ impl Render for SettingsView {
                                                 "mon-card-{}",
                                                 m.index
                                             )))
+                                            .w_full()
                                             .p_3()
                                             .rounded_md()
                                             .bg(bg)
@@ -1117,6 +1142,8 @@ impl Render for SettingsView {
                                             .gap_3()
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_1()
@@ -1127,6 +1154,7 @@ impl Render for SettingsView {
                                                             .gap_2()
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
                                                                     .text_sm()
                                                                     .font_semibold()
                                                                     .child(format!(
@@ -1136,6 +1164,7 @@ impl Render for SettingsView {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .px_2()
                                                                     .py_0p5()
                                                                     .rounded_full()
@@ -1163,10 +1192,11 @@ impl Render for SettingsView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_xs()
                                                     .font_semibold()
                                                     .text_color(if selected || is_auto_target {
-                                                        rgb(0x38bdf8).into()
+                                                        rgb(0x0284c7).into()
                                                     } else {
                                                         muted
                                                     })
@@ -1183,15 +1213,18 @@ impl Render for SettingsView {
                             // Preview di Layar Utama row
                             .child(
                                 div()
-                                    .pt_2()
+                                    .w_full()
+                                    .pt_3()
                                     .border_t_1()
                                     .border_color(border)
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap_3()
+                                    .gap_4()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
@@ -1209,17 +1242,19 @@ impl Render for SettingsView {
                                             ),
                                     )
                                     .child(
-                                        Button::new("btn-preview-primary")
-                                            .small()
-                                            .when(preview_on, |b| b.warning())
-                                            .label(if preview_on {
-                                                "Matikan Preview"
-                                            } else {
-                                                "Simpan & Preview Layar Utama"
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_preview_primary(window, cx);
-                                            })),
+                                        div().flex_shrink_0().child(
+                                            Button::new("btn-preview-primary")
+                                                .small()
+                                                .when(preview_on, |b| b.warning())
+                                                .label(if preview_on {
+                                                    "Matikan Preview"
+                                                } else {
+                                                    "Simpan & Preview"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_preview_primary(window, cx);
+                                                })),
+                                        ),
                                     ),
                             ),
                     )
@@ -1305,12 +1340,15 @@ impl Render for SettingsView {
                             // Banner Pintasan Darurat (menampilkan status pendaftaran hotkey sebenarnya + fallback)
                             .child({
                                 let active_hk = self.status.emergency_hotkey.clone();
-                                let (box_bg, box_border, title_fg, badge_text, body_text) =
+                                let (box_bg, box_border, title_fg, body_fg, pill_bg, pill_fg, badge_text, body_text) =
                                     if let Some(hk) = active_hk {
                                         (
-                                            rgb(0x1e293b),
+                                            rgb(0xf0f9ff),
+                                            rgb(0x7dd3fc),
+                                            rgb(0x0369a1),
+                                            rgb(0x334155),
                                             rgb(0x0284c7),
-                                            rgb(0x38bdf8),
+                                            rgb(0xffffff),
                                             hk.clone(),
                                             format!(
                                                 "Jika tampilan antrian salah layar atau menutupi layar utama saat Always on Top aktif, tekan {hk} (atau Alt+F4 di layar display) untuk langsung menyembunyikan display & membuka Pengaturan."
@@ -1318,9 +1356,12 @@ impl Render for SettingsView {
                                         )
                                     } else {
                                         (
-                                            rgb(0x451a03),
+                                            rgb(0xfffbeb),
                                             rgb(0xf59e0b),
-                                            rgb(0xfbbf24),
+                                            rgb(0x92400e),
+                                            rgb(0x78350f),
+                                            rgb(0xd97706),
+                                            rgb(0xffffff),
                                             "Tidak Terdaftar".to_string(),
                                             "Peringatan: Pintasan darurat global tidak dapat didaftarkan di sesi Windows ini (mungkin bentrok/dibatasi). Always on Top dinonaktifkan otomatis selama Preview Layar Utama; gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup display.".to_string(),
                                         )
@@ -1334,15 +1375,18 @@ impl Render for SettingsView {
                                     .border_color(box_border)
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .items_center()
                                             .justify_between()
                                             .gap_2()
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_xs()
                                                     .font_semibold()
                                                     .text_color(title_fg)
@@ -1350,22 +1394,21 @@ impl Render for SettingsView {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px_2()
                                                     .py_0p5()
                                                     .rounded_sm()
-                                                    .bg(rgb(0x0f172a))
-                                                    .border_1()
-                                                    .border_color(box_border)
+                                                    .bg(pill_bg)
                                                     .text_xs()
                                                     .font_semibold()
-                                                    .text_color(rgb(0xf8fafc))
+                                                    .text_color(pill_fg)
                                                     .child(badge_text),
                                             ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(0xe2e8f0))
+                                            .text_color(body_fg)
                                             .child(body_text),
                                     )
                             })
@@ -1416,12 +1459,15 @@ impl Render for SettingsView {
                             .gap_2p5()
                             .child(
                                 div()
+                                    .w_full()
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap_2()
+                                    .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
@@ -1443,6 +1489,7 @@ impl Render for SettingsView {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .gap_2()
@@ -1500,15 +1547,17 @@ impl Render for SettingsView {
                                 .w_full()
                                 .p_3()
                                 .rounded_lg()
-                                .bg(rgb(0x450a0a))
+                                .bg(rgb(0xfef2f2))
                                 .border_1()
-                                .border_color(rgb(0xef4444))
+                                .border_color(rgb(0xfca5a5))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap_0p5()
@@ -1516,18 +1565,19 @@ impl Render for SettingsView {
                                             div()
                                                 .text_xs()
                                                 .font_semibold()
-                                                .text_color(rgb(0xfecaca))
+                                                .text_color(rgb(0x991b1b))
                                                 .child("Konfirmasi Uninstall Sigita Display (Bebas UAC)"),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(0xfca5a5))
+                                                .text_color(rgb(0xb91c1c))
                                                 .child("Auto-start, konfigurasi, cache WebView2, dan file .exe akan dihapus permanen."),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .gap_2()
@@ -1557,25 +1607,31 @@ impl Render for SettingsView {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px_5()
                     .py_3()
                     .border_t_1()
                     .border_color(border)
+                    .bg(bg)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
-                        Button::new("btn-uninstall")
-                            .small()
-                            .danger()
-                            .label("Uninstall Aplikasi")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_uninstall = !this.confirm_uninstall;
-                                cx.notify();
-                            })),
+                        div().flex_shrink_0().child(
+                            Button::new("btn-uninstall")
+                                .small()
+                                .danger()
+                                .label("Uninstall Aplikasi")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_uninstall = !this.confirm_uninstall;
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1596,132 +1652,260 @@ impl Render for SettingsView {
                             ),
                     ),
             )
-            // === MODAL POPUP NOTIFIKASI AKSI ===
+            // === FLOATING TOAST NOTIFIKASI IN-APP (DEFERRED LAYER — ZERO OVERLAP) ===
+            .when_some(self.toast.clone(), |el, toast| {
+                let (accent, badge_bg, badge_fg, icon_text) = match toast.tone {
+                    ModalTone::Success => (rgb(0x10b981), rgb(0xd1fae5), rgb(0x065f46), "✓"),
+                    ModalTone::Warning => (rgb(0xf59e0b), rgb(0xfef3c7), rgb(0x92400e), "!"),
+                    ModalTone::Error => (rgb(0xef4444), rgb(0xfee2e2), rgb(0x991b1b), "×"),
+                    ModalTone::Info => (rgb(0x0284c7), rgb(0xe0f2fe), rgb(0x075985), "i"),
+                };
+                el.child(
+                    deferred(
+                        div()
+                            .id("toast-overlay-slot")
+                            .absolute()
+                            .bottom(px(66.0))
+                            .right(px(20.0))
+                            .w(px(390.0))
+                            .occlude()
+                            .child(
+                                div()
+                                    .id("toast-card")
+                                    .w_full()
+                                    .rounded_lg()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(accent)
+                                    .shadow_lg()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .child(div().w(px(4.0)).flex_shrink_0().bg(accent))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_3()
+                                            .flex()
+                                            .items_start()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded_full()
+                                                    .bg(badge_bg)
+                                                    .text_color(badge_fg)
+                                                    .text_xs()
+                                                    .font_bold()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(fg)
+                                                            .child(toast.title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .child(toast.message),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-toast-close")
+                                                    .flex_shrink_0()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(card_bg))
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(muted)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child("×")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toast = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .with_priority(10),
+                )
+            })
+            // === MODAL DIALOG KONFIRMASI / PERINGATAN KRITIS (DEFERRED TOP LAYER) ===
             .when_some(self.modal.clone(), |el, modal| {
                 let (accent_border, badge_bg, badge_fg, badge_text) = match modal.tone {
-                    ModalTone::Success => (rgb(0x10b981), rgb(0x064e3b), rgb(0x34d399), "SUKSES"),
-                    ModalTone::Warning => (rgb(0xf59e0b), rgb(0x451a03), rgb(0xfbbf24), "PERINGATAN"),
-                    ModalTone::Error => (rgb(0xef4444), rgb(0x450a0a), rgb(0xf87171), "GAGAL"),
-                    ModalTone::Info => (rgb(0x38bdf8), rgb(0x0c4a6e), rgb(0x7dd3fc), "INFO"),
+                    ModalTone::Success => (rgb(0x10b981), rgb(0xd1fae5), rgb(0x065f46), "SUKSES"),
+                    ModalTone::Warning => (rgb(0xf59e0b), rgb(0xfef3c7), rgb(0x92400e), "PERINGATAN"),
+                    ModalTone::Error => (rgb(0xef4444), rgb(0xfee2e2), rgb(0x991b1b), "GAGAL"),
+                    ModalTone::Info => (rgb(0x0284c7), rgb(0xe0f2fe), rgb(0x075985), "INFO"),
                 };
                 let confirm_preview = modal.confirm_preview;
                 el.child(
-                    div()
-                        .id("modal-backdrop")
-                        .track_focus(&self.modal_focus)
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x020617cc))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_6()
-                        .occlude()
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                            let key = ev.keystroke.key.as_str();
-                            if key == "escape" {
+                    deferred(
+                        div()
+                            .id("modal-backdrop")
+                            .track_focus(&self.modal_focus)
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x0f172a88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
+                            .occlude()
+                            .on_key_down(cx.listener(
+                                move |this, ev: &KeyDownEvent, window, cx| {
+                                    let key = ev.keystroke.key.as_str();
+                                    if key == "escape" {
+                                        this.modal = None;
+                                        cx.notify();
+                                    } else if key == "enter" {
+                                        if confirm_preview {
+                                            this.confirm_launch_preview(window, cx);
+                                        } else {
+                                            this.modal = None;
+                                            cx.notify();
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.modal = None;
                                 cx.notify();
-                            } else if key == "enter" {
-                                if confirm_preview {
-                                    this.confirm_launch_preview(window, cx);
-                                } else {
-                                    this.modal = None;
-                                    cx.notify();
-                                }
-                            }
-                            cx.stop_propagation();
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.modal = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .id("modal-dialog-card")
-                                .w_full()
-                                .max_w(px(460.0))
-                                .p_5()
-                                .rounded_xl()
-                                .bg(rgb(0x0f172a))
-                                .border_1()
-                                .border_color(accent_border)
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .on_click(|_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(badge_bg)
-                                                .text_color(badge_fg)
-                                                .text_xs()
-                                                .font_semibold()
-                                                .child(badge_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_semibold()
-                                                .text_color(rgb(0xf8fafc))
-                                                .child(modal.title),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(0xcbd5e1))
-                                        .child(modal.message),
-                                )
-                                .child(
-                                    div()
-                                        .pt_2()
-                                        .flex()
-                                        .justify_end()
-                                        .gap_2()
-                                        .when(confirm_preview, |row| {
-                                            row.child(
-                                                Button::new("btn-modal-cancel")
-                                                    .label("Batal")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.modal = None;
-                                                        cx.notify();
-                                                    })),
+                            }))
+                            .child(
+                                div()
+                                    .id("modal-dialog-card")
+                                    .w(px(460.0))
+                                    .max_w_full()
+                                    .rounded_xl()
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .shadow_lg()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .on_click(|_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(div().w_full().h(px(4.0)).bg(accent_border))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p_5()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_2p5()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(badge_bg)
+                                                            .text_color(badge_fg)
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .child(badge_text),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_base()
+                                                            .font_semibold()
+                                                            .text_color(fg)
+                                                            .child(modal.title),
+                                                    ),
                                             )
                                             .child(
-                                                Button::new("btn-modal-confirm-preview")
-                                                    .primary()
-                                                    .label("Tampilkan Preview")
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.confirm_launch_preview(window, cx);
-                                                        },
-                                                    )),
+                                                div()
+                                                    .w_full()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child(modal.message),
                                             )
-                                        })
-                                        .when(!confirm_preview, |row| {
-                                            row.child(
-                                                Button::new("btn-modal-ok")
-                                                    .primary()
-                                                    .label("OK, Mengerti")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.modal = None;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                ),
-                        ),
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .pt_3()
+                                                    .border_t_1()
+                                                    .border_color(border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap_2()
+                                                    .when(confirm_preview, |row| {
+                                                        row.child(
+                                                            Button::new("btn-modal-cancel")
+                                                                .label("Batal")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.modal = None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("btn-modal-confirm-preview")
+                                                                .primary()
+                                                                .label("Tampilkan Preview")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.confirm_launch_preview(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(!confirm_preview, |row| {
+                                                        row.child(
+                                                            Button::new("btn-modal-ok")
+                                                                .primary()
+                                                                .label("OK, Mengerti")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.modal = None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .with_priority(20),
                 )
             })
     }
@@ -1743,13 +1927,19 @@ fn setting_toggle_row(
         .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
                 .child(div().text_xs().font_semibold().child(title))
                 .child(div().text_xs().text_color(muted).child(desc.into())),
         )
-        .child(Switch::new(id).checked(checked).on_click(on_click))
+        .child(
+            div()
+                .flex_shrink_0()
+                .child(Switch::new(id).checked(checked).on_click(on_click)),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1772,6 +1962,8 @@ fn setting_stepper_row(
         .gap_4()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -1780,6 +1972,7 @@ fn setting_stepper_row(
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1p5()
