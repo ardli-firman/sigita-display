@@ -51,7 +51,7 @@ Teknisi dapat menjalankan opsi berikut dari terminal.
 - **Pintasan darurat.** Tekan **Ctrl + Alt + Shift + S** untuk menyembunyikan antrean dan membuka pengaturan. Jika kombinasi itu tidak tersedia, aplikasi mencoba **Ctrl + Alt + Shift + H**. Periksa pintasan aktif di tab **Otomatis**.
 - **System Tray Aktif:** Ikon indikator warna live (Hijau = Aktif, Kuning = Menunggu/Reconnect, Abu = Nonaktif, Merah = Error), otomatis muncul kembali jika `explorer.exe` restart (`TaskbarCreated`).
 - **Auto-Start & Uninstall 100% Bebas UAC:**
-  - Embedded manifest `asInvoker` + `PerMonitorV2`.
+  - Kedua engine berjalan dengan `asInvoker`. Modern menggunakan `PerMonitorV2`. Legacy mengikuti DPI sistem (`<dpiAware>true</dpiAware>`) untuk kompatibilitas Windows 7 SP1.
   - Auto-start via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` dengan opsi jeda startup agar driver VGA & LAN siap.
   - Terdaftar di **Windows Settings → Apps → Installed Apps** (`HKCU\...\Uninstall\SigitaDisplay`) dan memiliki tombol **Hapus aplikasi** di tab **Diagnostik**.
 

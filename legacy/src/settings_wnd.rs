@@ -33,11 +33,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::autostart::{self, to_wide_null};
-use crate::browser;
 use crate::config::{
     normalize_and_validate_url, normalize_optional_url, AppConfig, MonitorSelectionMode,
 };
 use crate::monitor::{enumerate_monitors, MonitorInfo};
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
+use windows_sys::Win32::UI::WindowsAndMessaging::{AdjustWindowRectEx, BN_CLICKED, WM_NCDESTROY};
 
 const SETTINGS_WND_CLASS: &str = "SigitaDisplayLegacySettingsWnd";
 
@@ -86,6 +87,10 @@ struct SettingsDialogState {
 }
 
 thread_local! {
+    // The thread owns a single settings window, including during WM_CREATE.
+    #[cfg(test)]
+    static TEST_SCREEN: Cell<Option<(i32,i32,i32)>> = const { Cell::new(None) };
+    static LAYOUT_DPI: Cell<i32> = const { Cell::new(96) };
     static ACTIVE_TAB: Cell<i32> = const { Cell::new(TAB_QUEUE) };
     static DIALOG_STATE: RefCell<Option<SettingsDialogState>> = const { RefCell::new(None) };
 }
@@ -111,6 +116,75 @@ pub fn show_modal_notice(title: &str, body: &str, is_error: bool) {
     show_msg(hwnd, title, body, is_error);
 }
 
+const CLIENT_WIDTH: i32 = 644;
+const CLIENT_HEIGHT: i32 = 523;
+const DIALOG_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
+fn scaled(value: i32, dpi: i32) -> i32 {
+    (value * dpi + 48) / 96
+}
+fn px(value: i32) -> i32 {
+    LAYOUT_DPI.with(|d| scaled(value, d.get()))
+}
+
+// Cap the whole layout together on small work areas. Scaling the frame
+// alone would leave the footer outside the visible client rectangle.
+fn fitted_dpi(system: i32, available_w: i32, available_h: i32) -> i32 {
+    system
+        .min(available_w * 96 / CLIENT_WIDTH)
+        .min(available_h * 96 / CLIENT_HEIGHT)
+        .max(1)
+}
+
+fn dialog_bounds() -> Option<(RECT, i32, RECT)> {
+    unsafe {
+        let mut work: RECT = zeroed();
+        let mut frame: RECT = zeroed();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0) == 0
+            || AdjustWindowRectEx(&mut frame, DIALOG_STYLE, 0, 0) == 0
+        {
+            return None;
+        }
+        let dc = GetDC(0);
+        let system = if dc == 0 {
+            96
+        } else {
+            let dpi = GetDeviceCaps(dc, LOGPIXELSX as i32);
+            ReleaseDC(0, dc);
+            if dpi > 0 {
+                dpi
+            } else {
+                96
+            }
+        };
+        let w = work.right - work.left;
+        let h = work.bottom - work.top;
+        #[cfg(test)]
+        let (system, w, h) = TEST_SCREEN.with(Cell::get).unwrap_or((system, w, h));
+        let fw = frame.right - frame.left;
+        let fh = frame.bottom - frame.top;
+        let dpi = fitted_dpi(system, w - fw, h - fh);
+        let width = scaled(CLIENT_WIDTH, dpi) + fw;
+        let height = scaled(CLIENT_HEIGHT, dpi) + fh;
+        let left = work.left + (w - width) / 2;
+        let top = work.top + (h - height) / 2;
+        Some((
+            RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            },
+            dpi,
+            RECT {
+                right: work.left + w,
+                bottom: work.top + h,
+                ..work
+            },
+        ))
+    }
+}
+
 pub fn open_or_focus_settings(
     host_hwnd: HWND,
     config: &AppConfig,
@@ -118,10 +192,18 @@ pub fn open_or_focus_settings(
     preview_on_primary: bool,
     emergency_hotkey: Option<&str>,
 ) {
+    let Some((bounds, dpi, work)) = dialog_bounds() else {
+        return;
+    };
     let existing =
         DIALOG_STATE.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().map(|d| d.hwnd)));
     if let Some(hwnd) = existing {
-        if hwnd != 0 {
+        // A hidden dialog can outlive a change of primary display or work area.
+        if LAYOUT_DPI.with(Cell::get) != dpi {
+            if unsafe { DestroyWindow(hwnd) } == 0 {
+                return;
+            }
+        } else {
             refresh_controls(
                 hwnd,
                 config,
@@ -132,6 +214,26 @@ pub fn open_or_focus_settings(
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+                };
+                let mut old: RECT = zeroed();
+                if GetWindowRect(hwnd, &mut old) != 0
+                    && (old.left < work.left
+                        || old.top < work.top
+                        || old.right > work.right
+                        || old.bottom > work.bottom)
+                {
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        bounds.left,
+                        bounds.top,
+                        bounds.right - bounds.left,
+                        bounds.bottom - bounds.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
                 SetForegroundWindow(hwnd);
             }
             return;
@@ -160,20 +262,17 @@ pub fn open_or_focus_settings(
         RegisterClassW(&wc);
     }
 
-    let mut work: RECT = unsafe { zeroed() };
-    unsafe {
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0);
-    }
+    LAYOUT_DPI.with(|d| d.set(dpi));
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-            work.left + ((work.right - work.left - 660) / 2).max(0),
-            work.top + ((work.bottom - work.top - 562) / 2).max(0),
-            660,
-            562,
+            DIALOG_STYLE,
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
             0,
             0,
             hinst,
@@ -186,13 +285,28 @@ pub fn open_or_focus_settings(
 
     let face = to_wide_null("Arial");
     let font_regular =
-        unsafe { CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+        unsafe { CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
     let font_bold =
-        unsafe { CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+        unsafe { CreateFontW(-px(14), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
 
     let title_face = to_wide_null("Arial Black");
     let font_title = unsafe {
-        CreateFontW(-14, 0, 0, 0, 900, 0, 0, 0, 0, 0, 0, 5, 0, title_face.as_ptr())
+        CreateFontW(
+            -px(14),
+            0,
+            0,
+            0,
+            900,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            5,
+            0,
+            title_face.as_ptr(),
+        )
     };
     build_controls(hwnd, hinst, font_regular, font_bold, font_title);
 
@@ -251,20 +365,34 @@ pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
 }
 
 pub fn destroy_settings_if_open() {
-    let old = DIALOG_STATE.with(|s| s.borrow_mut().take());
-    if let Some(st) = old {
+    let hwnd = DIALOG_STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|v| v.as_ref().map(|st| st.hwnd))
+    });
+    // WM_NCDESTROY owns cleanup, also when Windows destroys the dialog.
+    if let Some(hwnd) = hwnd {
         unsafe {
-            if st.hwnd != 0 {
-                DestroyWindow(st.hwnd);
-            }
-            if st.font_regular != 0 {
-                DeleteObject(st.font_regular);
-            }
-            if st.font_title != 0 {
-                DeleteObject(st.font_title);
-            }
-            if st.font_bold != 0 {
-                DeleteObject(st.font_bold);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn release_dialog(hwnd: HWND) {
+    let old = DIALOG_STATE.with(|s| {
+        let mut slot = s.try_borrow_mut().ok()?;
+        if slot.as_ref()?.hwnd == hwnd {
+            slot.take()
+        } else {
+            None
+        }
+    });
+    if let Some(st) = old {
+        for font in [st.font_regular, st.font_title, st.font_bold] {
+            if font != 0 {
+                unsafe {
+                    DeleteObject(font);
+                }
             }
         }
     }
@@ -289,10 +417,10 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT, f_title
                 cls_w.as_ptr(),
                 txt_w.as_ptr(),
                 WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                w,
-                h,
+                px(x),
+                px(y),
+                px(x + w) - px(x),
+                px(y + h) - px(y),
                 hwnd,
                 id as isize,
                 hinst,
@@ -316,7 +444,11 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT, f_title
             w,
             34,
             id,
-            if (TAB_QUEUE..=TAB_LAST).contains(&id) { f_title } else { f_bold },
+            if (TAB_QUEUE..=TAB_LAST).contains(&id) {
+                f_title
+            } else {
+                f_bold
+            },
         );
     };
     let label = |text: &str, y, id| {
@@ -342,10 +474,7 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT, f_title
 
     mk(
         "STATIC",
-        concat!(
-            "Sigita Display / Legacy ",
-            env!("CARGO_PKG_VERSION")
-        ),
+        concat!("Sigita Display / Legacy ", env!("CARGO_PKG_VERSION")),
         0,
         0,
         68,
@@ -574,10 +703,10 @@ unsafe fn paint_tv_mark(dc: isize) {
         paint_block(
             dc,
             RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
+                left: px(x),
+                top: px(y),
+                right: px(x + w),
+                bottom: px(y + h),
             },
             color,
         )
@@ -592,15 +721,20 @@ unsafe fn paint_tv_mark(dc: isize) {
 
 // Small line icons without a dependency on modern Windows symbol fonts.
 unsafe fn button_icon(dc: isize, id: i32, x: i32, y: i32) {
-    let pen = CreatePen(PS_SOLID, 2, INK);
+    let pen = CreatePen(PS_SOLID, px(2), INK);
     if pen == 0 {
         return;
     }
     let prev = SelectObject(dc, pen);
     let stroke = |path: &[(i32, i32)]| {
-        MoveToEx(dc, x + path[0].0, y + path[0].1, std::ptr::null_mut());
+        MoveToEx(
+            dc,
+            x + px(path[0].0),
+            y + px(path[0].1),
+            std::ptr::null_mut(),
+        );
         for &(dx, dy) in &path[1..] {
-            LineTo(dc, x + dx, y + dy);
+            LineTo(dc, x + px(dx), y + px(dy));
         }
     };
     match id {
@@ -690,13 +824,13 @@ unsafe fn paint_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
         &mut measure,
         DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let gap = 23;
-    if rect.right - rect.left >= measure.right + gap + 10 {
+    let gap = px(23);
+    if rect.right - rect.left >= measure.right + gap + px(6) {
         button_icon(
             dc,
             id,
             (rect.left + rect.right - measure.right - gap) / 2,
-            (rect.top + rect.bottom - 16) / 2,
+            (rect.top + rect.bottom - px(16)) / 2,
         );
         rect.left += gap;
     }
@@ -734,13 +868,11 @@ fn refresh_controls(
         config.health_check_url.as_deref().unwrap_or(""),
     );
 
-    let detected_browser = browser::detect_browser(config.browser_path.as_deref())
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
+    // An empty edit is the persisted automatic choice, even if a browser is installed.
     set_ctrl_text(
         hwnd,
         ID_EDIT_BROWSER,
-        config.browser_path.as_deref().unwrap_or(&detected_browser),
+        config.browser_path.as_deref().unwrap_or(""),
     );
 
     set_check(
@@ -856,6 +988,9 @@ fn set_ctrl_text(hwnd: HWND, id: i32, text: &str) {
         let w = to_wide_null(text);
         unsafe {
             SetWindowTextW(ctrl, w.as_ptr());
+            if id == ID_BTN_PREVIEW {
+                InvalidateRect(ctrl, null(), 0);
+            }
         }
     }
 }
@@ -1066,36 +1201,50 @@ unsafe extern "system" fn settings_wnd_proc(
             let mut area: RECT = zeroed();
             GetClientRect(hwnd, &mut area);
             paint_block(dc, area, PAPER);
-            paint_block(dc, RECT { bottom: 63, ..area }, INK);
-            paint_block(dc, RECT { bottom: 61, ..area }, ORANGE);
+            paint_block(
+                dc,
+                RECT {
+                    bottom: px(63),
+                    ..area
+                },
+                INK,
+            );
+            paint_block(
+                dc,
+                RECT {
+                    bottom: px(61),
+                    ..area
+                },
+                ORANGE,
+            );
             paint_tv_mark(dc);
             paint_frame(
                 dc,
                 RECT {
-                    left: 18,
-                    top: 121,
-                    right: 626,
-                    bottom: 175,
+                    left: px(18),
+                    top: px(121),
+                    right: px(626),
+                    bottom: px(175),
                 },
                 YELLOW,
             );
             paint_block(
                 dc,
                 RECT {
-                    left: 21,
-                    top: 191,
-                    right: 629,
-                    bottom: 450,
+                    left: px(21),
+                    top: px(191),
+                    right: px(629),
+                    bottom: px(450),
                 },
                 INK,
             );
             paint_frame(
                 dc,
                 RECT {
-                    left: 18,
-                    top: 188,
-                    right: 626,
-                    bottom: 447,
+                    left: px(18),
+                    top: px(188),
+                    right: px(626),
+                    bottom: px(447),
                 },
                 WHITE,
             );
@@ -1118,6 +1267,10 @@ unsafe extern "system" fn settings_wnd_proc(
             1
         }
         WM_COMMAND => {
+            // Only action buttons and tabs are routed here. Ignore focus and edit notifications.
+            if ((wparam >> 16) & 0xffff) != BN_CLICKED as usize {
+                return 0;
+            }
             let id = (wparam & 0xFFFF) as i32;
             let host_hwnd = DIALOG_STATE.with(|s| {
                 s.try_borrow()
@@ -1270,6 +1423,10 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             0
         }
+        WM_NCDESTROY => {
+            release_dialog(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CLOSE => {
             // Tutup window settings = sembunyi ke System Tray (Host & layar antrian tetap hidup)
             ShowWindow(hwnd, SW_HIDE);
@@ -1282,6 +1439,22 @@ unsafe extern "system" fn settings_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footer_fits_scaled_work_area() {
+        for (dpi, fw, fh) in [(96, 16, 39), (144, 22, 56), (168, 24, 64), (192, 26, 71)] {
+            for (w, h) in [(1366, 728), (1920, 1040), (2560, 1400), (1024, 560)] {
+                let d = fitted_dpi(dpi, w - fw, h - fh);
+                assert!(d <= dpi);
+                assert!(scaled(CLIENT_WIDTH, d) + fw <= w);
+                assert!(scaled(CLIENT_HEIGHT, d) + fh <= h);
+                assert!(scaled(468 + 34, d) < scaled(CLIENT_HEIGHT, d));
+                if w == 2560 {
+                    assert_eq!(d, dpi);
+                }
+            }
+        }
+    }
 
     #[test]
     fn tab_controls_have_unique_ids() {
@@ -1297,6 +1470,51 @@ mod tests {
 
     #[test]
     #[ignore = "requires an interactive Windows desktop"]
+    fn reopening_fits_footer_after_resolution_change() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let config = AppConfig::default();
+        for (system, w, h) in [
+            (144, 1920, 1080),
+            (168, 1920, 1080),
+            (192, 2560, 1440),
+            (192, 1366, 728),
+            (96, 1920, 1080),
+            (96, 1366, 728),
+        ] {
+            TEST_SCREEN.with(|v| v.set(Some((system, w, h))));
+            open_or_focus_settings(0, &config, "Uji", false, None);
+            let hwnd = DIALOG_STATE.with(|s| s.borrow().as_ref().unwrap().hwnd);
+            unsafe {
+                let mut window: RECT = zeroed();
+                let mut client: RECT = zeroed();
+                assert_ne!(GetWindowRect(hwnd, &mut window), 0);
+                assert_ne!(GetClientRect(hwnd, &mut client), 0);
+                let (_, _, work) = dialog_bounds().unwrap();
+                assert!(
+                    window.left >= work.left
+                        && window.top >= work.top
+                        && window.right <= work.right
+                        && window.bottom <= work.bottom
+                );
+                assert_eq!(client.bottom, px(CLIENT_HEIGHT));
+                if h >= 1080 {
+                    assert_eq!(LAYOUT_DPI.with(Cell::get), system);
+                }
+                for id in [ID_BTN_TRAY, ID_BTN_SAVE] {
+                    let mut button: RECT = zeroed();
+                    assert_ne!(GetWindowRect(GetDlgItem(hwnd, id), &mut button), 0);
+                    assert!(button.bottom - button.top >= px(34) - 1);
+                    assert!(button.bottom < window.bottom && button.right < window.right);
+                }
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        destroy_settings_if_open();
+        TEST_SCREEN.with(|v| v.set(None));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
     fn changing_tabs_preserves_edits() {
         use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         open_or_focus_settings(
@@ -1307,6 +1525,16 @@ mod tests {
             Some("Ctrl + Alt + Shift + S"),
         );
         let hwnd = DIALOG_STATE.with(|slot| slot.borrow().as_ref().unwrap().hwnd);
+        assert_eq!(get_ctrl_text(hwnd, ID_EDIT_BROWSER), "");
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                ((1usize) << 16) | (TAB_QUEUE + 1) as usize,
+                0,
+            );
+        }
+        assert_eq!(ACTIVE_TAB.with(Cell::get), TAB_QUEUE);
         set_ctrl_text(hwnd, ID_EDIT_URL, "http://localhost/antrean");
         for page in [0, 1, 2, 3, 0] {
             unsafe {
@@ -1334,6 +1562,21 @@ mod tests {
             }
         }
         assert_eq!(get_ctrl_text(hwnd, ID_EDIT_URL), "http://localhost/antrean");
+        update_status_banner("Pratinjau", true);
+        assert_eq!(get_ctrl_text(hwnd, ID_BTN_PREVIEW), "Akhiri pratinjau");
+        unsafe {
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
+        assert!(DIALOG_STATE.with(|s| s.borrow().is_none()));
+        let mut custom = AppConfig::default();
+        custom.browser_path = Some(r"C:\Demo\browser.exe".into());
+        open_or_focus_settings(0, &custom, "Uji", false, None);
+        let second = DIALOG_STATE.with(|s| s.borrow().as_ref().unwrap().hwnd);
+        assert_eq!(
+            get_ctrl_text(second, ID_EDIT_BROWSER),
+            custom.browser_path.unwrap()
+        );
         destroy_settings_if_open();
+        assert!(DIALOG_STATE.with(|s| s.borrow().is_none()));
     }
 }

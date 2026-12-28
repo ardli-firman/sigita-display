@@ -863,28 +863,32 @@ impl SettingsView {
             .child(
                 div()
                     .pt_1()
-                    .text_size(px(16.)).font_semibold()
+                    .text_size(px(16.))
+                    .font_semibold()
                     .child("Alamat API SIMRS (opsional)"),
             )
             .child(Input::new(&self.health_url_input).cleanable(true))
+            .child(div().text_sm().text_color(muted).child(
+                "Isi jika data antrean berasal dari alamat lain. Suara panggilan diputar otomatis.",
+            ))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Isi jika data antrean berasal dari alamat lain. Suara panggilan diputar otomatis."),
+                    .mt_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(setting_toggle_row(
+                        "sw-enabled",
+                        "Tampilkan antrean di TV",
+                        "Tampilkan otomatis saat layar tambahan terhubung.",
+                        self.config.display_enabled,
+                        muted,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.config.display_enabled = *checked;
+                            cx.notify();
+                        }),
+                    )),
             )
-            .child(div().mt_2().pt_3().border_t_1().border_color(border)
-            .child(setting_toggle_row(
-                "sw-enabled",
-                "Tampilkan antrean di TV",
-                "Tampilkan otomatis saat layar tambahan terhubung.",
-                self.config.display_enabled,
-                muted,
-                cx.listener(|this, checked: &bool, _, cx| {
-                    this.config.display_enabled = *checked;
-                    cx.notify();
-                }),
-            )))
     }
 
     fn screens_page(&self, cx: &mut Context<Self>) -> Div {
@@ -1139,7 +1143,7 @@ if primary { return; }
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(16.))
                                     .font_semibold()
                                     .child("Pratinjau di layar utama"),
                             )
@@ -1369,11 +1373,21 @@ if primary { return; }
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
-                                    .child(div().text_lg().font_weight(gpui::FontWeight::BLACK).child("Log aplikasi"))
-                                    .child(div().text_size(px(13.)).text_color(muted).child(format!(
-                                        "File: {}",
-                                        app_info::host_log_path().display()
-                                    ))),
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(gpui::FontWeight::BLACK)
+                                            .child("Log aplikasi"),
+                                    )
+                                    .child(div().text_size(px(13.)).text_color(muted).child(
+                                        format!(
+                                            "File: {}",
+                                            app_info::host_log_path()
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                        ),
+                                    )),
                             )
                             .child(
                                 div()
@@ -1435,10 +1449,13 @@ if primary { return; }
                 div()
                     .flex_shrink_0()
                     .flex()
+                    .gap_3()
                     .justify_between()
                     .items_center()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(muted)
                             .child("Hapus aplikasi dan pengaturannya dari komputer ini."),
@@ -1495,14 +1512,14 @@ impl Render for SettingsView {
 
             .font_family("Arial")
             .child(
-                div().flex_shrink_0().w_full().flex().items_center().justify_between().px_5().py_3()
+                div().flex_shrink_0().w_full().flex().items_center().justify_between().gap_3().px_5().py_3()
                     .bg(rgb(ORANGE)).border_b_2().border_color(border)
-                    .child(div().flex().items_center().gap_3()
+                    .child(div().flex().flex_1().min_w_0().items_center().gap_3()
                         .child(tv_mark())
                         .child(div().flex().flex_col()
                             .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::BLACK).child(app_info::APP_NAME))
                             .child(div().text_size(px(13.)).font_medium().child(format!("TV antrean  /  v{}",app_info::APP_VERSION)))))
-                    .child(div().flex().items_center().gap_2()
+                    .child(div().flex().flex_shrink_0().items_center().gap_2()
                             .child(
                                 Button::new("btn-check-update-top")
                                     .small()
@@ -1645,7 +1662,7 @@ impl Render for SettingsView {
                     .when(page == Page::Diagnostics && self.confirm_uninstall, |el| {
                         el.child(
                             div()
-                                .w_full()
+                                .flex_shrink_0().mx_5().mb_2()
                                 .p_3()
                                 .rounded_lg()
                                 .bg(rgb(0xfef2f2))
@@ -1664,10 +1681,10 @@ impl Render for SettingsView {
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(16.))
                                                 .font_semibold()
                                                 .text_color(rgb(0x991b1b))
-                                                .child("Konfirmasi Uninstall Sigita Display (Bebas UAC)"),
+                                                .child("Hapus Sigita Display?"),
                                         )
                                         .child(
                                             div()
@@ -1717,7 +1734,7 @@ impl Render for SettingsView {
                     .items_center()
                     .justify_between()
                     .gap_3()
- .child(div().text_size(px(13.)).text_color(muted).child("Perubahan di semua tab disimpan bersama."))
+ .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(muted).child("Perubahan di semua tab disimpan bersama."))
                     .child(
                         div()
                             .flex_shrink_0()
