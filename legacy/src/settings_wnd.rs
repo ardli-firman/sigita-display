@@ -1,6 +1,17 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
 use std::ptr::null;
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{
+    CreatePen, DrawFocusRect, DrawTextW, FillRect, InvalidateRect, LineTo, MoveToEx, SelectObject,
+    SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor, DC_BRUSH, DT_CALCRECT, DT_CENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, PS_SOLID, TRANSPARENT,
+};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetDlgCtrlID, SystemParametersInfoW, BS_OWNERDRAW, SPI_GETWORKAREA, SW_SHOWNA,
+    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WS_CLIPCHILDREN,
+};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -14,10 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowTextLengthW,
     GetWindowTextW, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, ES_NUMBER, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_OKCANCEL, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CS_HREDRAW,
+    CS_VREDRAW, ES_AUTOHSCROLL, ES_NUMBER, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_OKCANCEL, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_SETFONT, WNDCLASSW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_MINIMIZEBOX, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -68,6 +78,7 @@ struct SettingsDialogState {
     host_hwnd: HWND,
     font_regular: HFONT,
     font_bold: HFONT,
+    font_title: HFONT,
     monitors: Vec<MonitorInfo>,
     preview_on_primary: bool,
     emergency_hotkey: Option<String>,
@@ -75,6 +86,7 @@ struct SettingsDialogState {
 }
 
 thread_local! {
+    static ACTIVE_TAB: Cell<i32> = const { Cell::new(TAB_QUEUE) };
     static DIALOG_STATE: RefCell<Option<SettingsDialogState>> = const { RefCell::new(None) };
 }
 
@@ -106,14 +118,17 @@ pub fn open_or_focus_settings(
     preview_on_primary: bool,
     emergency_hotkey: Option<&str>,
 ) {
-    let existing = DIALOG_STATE.with(|s| {
-        s.try_borrow()
-            .ok()
-            .and_then(|b| b.as_ref().map(|d| d.hwnd))
-    });
+    let existing =
+        DIALOG_STATE.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().map(|d| d.hwnd)));
     if let Some(hwnd) = existing {
         if hwnd != 0 {
-            refresh_controls(hwnd, config, status_text, preview_on_primary, emergency_hotkey);
+            refresh_controls(
+                hwnd,
+                config,
+                status_text,
+                preview_on_primary,
+                emergency_hotkey,
+            );
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 ShowWindow(hwnd, SW_RESTORE);
@@ -145,16 +160,20 @@ pub fn open_or_focus_settings(
         RegisterClassW(&wc);
     }
 
+    let mut work: RECT = unsafe { zeroed() };
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0);
+    }
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            140,
-            12,
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            work.left + ((work.right - work.left - 660) / 2).max(0),
+            work.top + ((work.bottom - work.top - 562) / 2).max(0),
             660,
-            708,
+            562,
             0,
             0,
             hinst,
@@ -165,11 +184,17 @@ pub fn open_or_focus_settings(
         return;
     }
 
-    let face = to_wide_null("Segoe UI");
-    let font_regular = unsafe { CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
-    let font_bold = unsafe { CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+    let face = to_wide_null("Arial");
+    let font_regular =
+        unsafe { CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
+    let font_bold =
+        unsafe { CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, face.as_ptr()) };
 
-    build_controls(hwnd, hinst, font_regular, font_bold);
+    let title_face = to_wide_null("Arial Black");
+    let font_title = unsafe {
+        CreateFontW(-14, 0, 0, 0, 900, 0, 0, 0, 0, 0, 0, 5, 0, title_face.as_ptr())
+    };
+    build_controls(hwnd, hinst, font_regular, font_bold, font_title);
 
     DIALOG_STATE.with(|s| {
         if let Ok(mut b) = s.try_borrow_mut() {
@@ -178,6 +203,7 @@ pub fn open_or_focus_settings(
                 host_hwnd,
                 font_regular,
                 font_bold,
+                font_title,
                 monitors: Vec::new(),
                 preview_on_primary,
                 emergency_hotkey: emergency_hotkey.map(|v| v.to_string()),
@@ -186,7 +212,13 @@ pub fn open_or_focus_settings(
         }
     });
 
-    refresh_controls(hwnd, config, status_text, preview_on_primary, emergency_hotkey);
+    refresh_controls(
+        hwnd,
+        config,
+        status_text,
+        preview_on_primary,
+        emergency_hotkey,
+    );
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
@@ -205,14 +237,14 @@ pub fn update_status_banner(status_text: &str, preview_on_primary: bool) {
         0
     });
     if hwnd != 0 {
-        set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
+        set_ctrl_text(hwnd, ID_LBL_STATUS, status_text);
         set_ctrl_text(
             hwnd,
             ID_BTN_PREVIEW,
             if preview_on_primary {
-                "Matikan Preview"
+                "Akhiri pratinjau"
             } else {
-                "Simpan & Preview"
+                "Simpan & pratinjau"
             },
         );
     }
@@ -228,6 +260,9 @@ pub fn destroy_settings_if_open() {
             if st.font_regular != 0 {
                 DeleteObject(st.font_regular);
             }
+            if st.font_title != 0 {
+                DeleteObject(st.font_title);
+            }
             if st.font_bold != 0 {
                 DeleteObject(st.font_bold);
             }
@@ -235,8 +270,17 @@ pub fn destroy_settings_if_open() {
     }
 }
 
-fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
-    let mk = |cls: &str, text: &str, style: u32, ex: u32, x: i32, y: i32, w: i32, h: i32, id: i32, font: HFONT| {
+fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT, f_title: HFONT) {
+    let mk = |cls: &str,
+              text: &str,
+              style: u32,
+              ex: u32,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: i32,
+              font: HFONT| {
         let cls_w = to_wide_null(cls);
         let txt_w = to_wide_null(text);
         let ctrl = unsafe {
@@ -261,52 +305,417 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT) {
         ctrl
     };
 
-    // Header status
-    mk("STATIC", "Sigita Display — Legacy Edition (Windows 7 / 10 / 11)", 0, 0, 18, 14, 410, 22, 0, f_bold);
-    mk("BUTTON", "Cek Update", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 442, 10, 92, 28, ID_BTN_CHECK_UPDATE, f_reg);
-    mk("BUTTON", "Reload", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 540, 10, 90, 28, ID_BTN_RELOAD, f_reg);
-    mk("STATIC", "Status Live: ...", 0, 0, 18, 40, 610, 22, ID_LBL_STATUS, f_reg);
+    let button = |label: &str, x, y, w, id| {
+        mk(
+            "BUTTON",
+            label,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
+            0,
+            x,
+            y,
+            w,
+            34,
+            id,
+            if (TAB_QUEUE..=TAB_LAST).contains(&id) { f_title } else { f_bold },
+        );
+    };
+    let label = |text: &str, y, id| {
+        mk("STATIC", text, 0, 0, 34, y, 576, 22, id, f_title);
+    };
+    let note = |text: &str, y, id| {
+        mk("STATIC", text, 0, 0, 34, y, 576, 46, id, f_reg);
+    };
+    let field = |y, id| {
+        mk(
+            "EDIT",
+            "",
+            ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER,
+            WS_EX_CLIENTEDGE,
+            34,
+            y,
+            576,
+            28,
+            id,
+            f_reg,
+        );
+    };
 
-    // Group 1: Website Antrian
-    mk("BUTTON", "1. Website Antrian (Local Network)", BS_GROUPBOX as u32, 0, 16, 70, 616, 112, 0, f_bold);
-    mk("STATIC", "URL Utama:", 0, 0, 30, 98, 92, 22, 0, f_reg);
-    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 126, 94, 490, 26, ID_EDIT_URL, f_reg);
-    mk("STATIC", "URL API (ops.):", 0, 0, 30, 134, 92, 22, 0, f_reg);
-    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 126, 130, 490, 26, ID_EDIT_HEALTH_URL, f_reg);
+    mk(
+        "STATIC",
+        concat!(
+            "Sigita Display / Legacy ",
+            env!("CARGO_PKG_VERSION")
+        ),
+        0,
+        0,
+        68,
+        20,
+        232,
+        24,
+        BRAND,
+        f_title,
+    );
+    button("Cek pembaruan", 310, 14, 158, ID_BTN_CHECK_UPDATE);
+    button("Muat ulang TV", 478, 14, 147, ID_BTN_RELOAD);
+    for (i, text) in ["Antrean", "Layar", "Otomatis", "Diagnostik"]
+        .iter()
+        .enumerate()
+    {
+        button(text, 18 + i as i32 * 154, 76, 146, TAB_QUEUE + i as i32);
+    }
+    mk("STATIC", "", 0, 0, 28, 130, 588, 40, ID_LBL_STATUS, f_bold);
 
-    // Group 2: Multi-Monitor & Multi-GPU
-    mk("BUTTON", "2. Layar Tujuan (Motherboard iGPU & VGA External)", BS_GROUPBOX as u32, 0, 16, 192, 616, 144, 0, f_bold);
-    mk("BUTTON", "Otomatis Second Screen (Disarankan)", BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP, 0, 30, 220, 260, 22, ID_RADIO_AUTO, f_reg);
-    mk("BUTTON", "Pilih Monitor Spesifik", BS_AUTORADIOBUTTON as u32 | WS_TABSTOP, 0, 300, 220, 180, 22, ID_RADIO_SPEC, f_reg);
-    mk("COMBOBOX", "", CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP, 0, 30, 250, 586, 200, ID_COMBO_MON, f_reg);
-    mk("BUTTON", "Scan Ulang Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 30, 290, 140, 30, ID_BTN_RESCAN, f_reg);
-    mk("BUTTON", "Identifikasi Layar", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 180, 290, 150, 30, ID_BTN_IDENTIFY, f_reg);
-    mk("BUTTON", "Simpan & Preview", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 446, 290, 170, 30, ID_BTN_PREVIEW, f_reg);
+    label("Alamat halaman antrean", 204, 1100);
+    field(230, ID_EDIT_URL);
+    label("Alamat API SIMRS (opsional)", 276, 1101);
+    field(302, ID_EDIT_HEALTH_URL);
+    note("Isi alamat API jika nomor antrean diperbarui dari alamat terpisah. Kosongkan untuk hanya memeriksa alamat utama.",344,1102);
+    mk(
+        "BUTTON",
+        "Tampilkan antrean di TV",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        0,
+        34,
+        400,
+        470,
+        24,
+        ID_CHK_ENABLED,
+        f_bold,
+    );
 
-    // Group 3: Browser & Perilaku Windows
-    mk("BUTTON", "3. Browser, Auto-Start & Perilaku Display (Bebas UAC)", BS_GROUPBOX as u32, 0, 16, 346, 616, 260, 0, f_bold);
-    mk("STATIC", "Browser (opsional, kosong = auto Chrome/Edge):", 0, 0, 30, 372, 340, 20, 0, f_reg);
-    mk("EDIT", "", ES_AUTOHSCROLL as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 30, 394, 586, 25, ID_EDIT_BROWSER, f_reg);
+    label("Layar tujuan", 204, 1110);
+    mk(
+        "BUTTON",
+        "Otomatis (disarankan)",
+        BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
+        0,
+        34,
+        239,
+        250,
+        25,
+        ID_RADIO_AUTO,
+        f_reg,
+    );
+    mk(
+        "BUTTON",
+        "Pilih sendiri",
+        BS_AUTORADIOBUTTON as u32 | WS_TABSTOP,
+        0,
+        300,
+        239,
+        240,
+        25,
+        ID_RADIO_SPEC,
+        f_reg,
+    );
+    mk(
+        "COMBOBOX",
+        "",
+        CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
+        0,
+        34,
+        276,
+        576,
+        200,
+        ID_COMBO_MON,
+        f_reg,
+    );
+    button("Cari ulang layar", 34, 320, 160, ID_BTN_RESCAN);
+    button("Identifikasi layar", 204, 320, 168, ID_BTN_IDENTIFY);
+    button("Simpan & pratinjau", 420, 320, 190, ID_BTN_PREVIEW);
+    note("Gunakan pratinjau untuk menguji tampilan di layar utama. Jika TV terlepas, antrean tidak akan pindah ke layar utama.",379,1111);
 
-    mk("BUTTON", "Auto-Start saat Boot Windows (HKCU, tanpa Admin/UAC)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 430, 420, 22, ID_CHK_AUTOSTART, f_reg);
-    mk("BUTTON", "Cegah Layar Tidur & Screensaver", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 456, 280, 22, ID_CHK_SLEEP, f_reg);
-    mk("BUTTON", "Always on Top (Selalu di Atas)", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 330, 456, 260, 22, ID_CHK_ONTOP, f_reg);
-    mk("BUTTON", "Aktifkan Layar Antrian", BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 0, 30, 482, 260, 22, ID_CHK_ENABLED, f_reg);
+    label("Pengaturan otomatis", 202, 1120);
+    for (text, x, y, id) in [
+        ("Mulai bersama Windows", 34, 231, ID_CHK_AUTOSTART),
+        ("Jaga layar tetap menyala", 34, 261, ID_CHK_SLEEP),
+        ("Selalu di atas aplikasi lain", 312, 261, ID_CHK_ONTOP),
+    ] {
+        mk(
+            "BUTTON",
+            text,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+            0,
+            x,
+            y,
+            270,
+            22,
+            id,
+            f_reg,
+        );
+    }
+    for (x, title, id, caption) in [
+        (34, "Jeda mulai (detik)", ID_EDIT_DELAY, 1121),
+        (312, "Sambung ulang (detik)", ID_EDIT_RETRY, 1122),
+    ] {
+        mk("STATIC", title, 0, 0, x, 305, 177, 24, caption, f_reg);
+        mk(
+            "EDIT",
+            "",
+            ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER,
+            WS_EX_CLIENTEDGE,
+            x + 180,
+            301,
+            68,
+            27,
+            id,
+            f_reg,
+        );
+    }
+    label("", 352, ID_LBL_HOTKEY_TITLE);
+    note("", 379, ID_LBL_HOTKEY_DESC);
 
-    mk("STATIC", "Jeda Startup (detik):", 0, 0, 30, 516, 140, 22, 0, f_reg);
-    mk("EDIT", "4", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 175, 512, 60, 24, ID_EDIT_DELAY, f_reg);
+    label("Lokasi browser (opsional)", 204, 1130);
+    field(232, ID_EDIT_BROWSER);
+    note(
+        "Kosongkan untuk mencari Chrome atau Edge secara otomatis.",
+        271,
+        1131,
+    );
+    label("Pemeliharaan aplikasi", 336, 1132);
+    button("Buka log", 34, 374, 132, ID_BTN_OPEN_LOG);
+    button("Hapus aplikasi", 450, 374, 160, ID_BTN_UNINSTALL);
 
-    mk("STATIC", "Interval Reconnect (detik):", 0, 0, 280, 516, 170, 22, 0, f_reg);
-    mk("EDIT", "5", ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER, WS_EX_CLIENTEDGE, 455, 512, 60, 24, ID_EDIT_RETRY, f_reg);
+    button("Tutup ke tray", 293, 468, 140, ID_BTN_TRAY);
+    button("Simpan & terapkan", 446, 468, 180, ID_BTN_SAVE);
+    select_tab(hwnd, TAB_QUEUE);
+}
 
-    mk("STATIC", "Pintasan Darurat: Ctrl + Alt + Shift + S", 0, 0, 30, 548, 586, 20, ID_LBL_HOTKEY_TITLE, f_bold);
-    mk("STATIC", "Jika layar antrian salah monitor / menutupi layar utama, tekan pintasan darurat untuk langsung sembunyikan & buka Pengaturan.", 0, 0, 30, 568, 586, 32, ID_LBL_HOTKEY_DESC, f_reg);
+const BRAND: i32 = 1090;
+const TAB_QUEUE: i32 = 1200;
+const TAB_SCREENS: i32 = TAB_QUEUE + 1;
+const TAB_AUTOMATION: i32 = TAB_QUEUE + 2;
+const TAB_LAST: i32 = TAB_QUEUE + 3;
+const PAGES: [&[i32]; 4] = [
+    &[
+        1100,
+        1101,
+        1102,
+        ID_EDIT_URL,
+        ID_EDIT_HEALTH_URL,
+        ID_CHK_ENABLED,
+    ],
+    &[
+        1110,
+        1111,
+        ID_RADIO_AUTO,
+        ID_RADIO_SPEC,
+        ID_COMBO_MON,
+        ID_BTN_RESCAN,
+        ID_BTN_IDENTIFY,
+        ID_BTN_PREVIEW,
+    ],
+    &[
+        1120,
+        1121,
+        1122,
+        ID_CHK_AUTOSTART,
+        ID_CHK_SLEEP,
+        ID_CHK_ONTOP,
+        ID_EDIT_DELAY,
+        ID_EDIT_RETRY,
+        ID_LBL_HOTKEY_TITLE,
+        ID_LBL_HOTKEY_DESC,
+    ],
+    &[
+        1130,
+        1131,
+        1132,
+        ID_EDIT_BROWSER,
+        ID_BTN_OPEN_LOG,
+        ID_BTN_UNINSTALL,
+    ],
+];
 
-    // Bottom buttons
-    mk("BUTTON", "Uninstall Aplikasi", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 16, 620, 134, 32, ID_BTN_UNINSTALL, f_reg);
-    mk("BUTTON", "Buka Log", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 158, 620, 96, 32, ID_BTN_OPEN_LOG, f_reg);
-    mk("BUTTON", "Tutup ke Tray", BS_PUSHBUTTON as u32 | WS_TABSTOP, 0, 366, 620, 118, 32, ID_BTN_TRAY, f_reg);
-    mk("BUTTON", "Simpan & Terapkan", BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 0, 492, 620, 140, 32, ID_BTN_SAVE, f_bold);
+// Keep controls alive so switching pages preserves unsaved edits.
+fn select_tab(hwnd: HWND, tab: i32) {
+    ACTIVE_TAB.with(|v| v.set(tab));
+    unsafe {
+        for (index, ids) in PAGES.iter().enumerate() {
+            let show = if TAB_QUEUE + index as i32 == tab {
+                SW_SHOWNA
+            } else {
+                SW_HIDE
+            };
+            for &id in *ids {
+                ShowWindow(GetDlgItem(hwnd, id), show);
+            }
+        }
+        InvalidateRect(hwnd, null(), 1);
+        for id in TAB_QUEUE..=TAB_LAST {
+            InvalidateRect(GetDlgItem(hwnd, id), null(), 1);
+        }
+    }
+}
+
+// GDI COLORREF values are BGR.
+const INK: u32 = 0x1e2020;
+const ORANGE: u32 = 0x2b83ff;
+const PAPER: u32 = 0xeaf9ff;
+const YELLOW: u32 = 0xb7f2ff;
+const WHITE: u32 = 0xffffff;
+
+unsafe fn paint_block(dc: isize, r: RECT, color: u32) {
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH as i32));
+}
+
+unsafe fn paint_frame(dc: isize, mut r: RECT, color: u32) {
+    paint_block(dc, r, INK);
+    r.top += 2;
+    r.bottom -= 2;
+    r.left += 2;
+    r.right -= 2;
+    paint_block(dc, r, color);
+}
+
+unsafe fn paint_tv_mark(dc: isize) {
+    let block = |x, y, w, h, color| {
+        paint_block(
+            dc,
+            RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            color,
+        )
+    };
+    block(18, 11, 40, 40, INK);
+    for (i, color) in [PAPER, 0x4ed3ff, 0xbbdf76, ORANGE].into_iter().enumerate() {
+        block(26 + i as i32 * 6, 20, 6, 16, color);
+    }
+    block(36, 36, 4, 3, PAPER);
+    block(32, 39, 12, 2, PAPER);
+}
+
+// Small line icons without a dependency on modern Windows symbol fonts.
+unsafe fn button_icon(dc: isize, id: i32, x: i32, y: i32) {
+    let pen = CreatePen(PS_SOLID, 2, INK);
+    if pen == 0 {
+        return;
+    }
+    let prev = SelectObject(dc, pen);
+    let stroke = |path: &[(i32, i32)]| {
+        MoveToEx(dc, x + path[0].0, y + path[0].1, std::ptr::null_mut());
+        for &(dx, dy) in &path[1..] {
+            LineTo(dc, x + dx, y + dy);
+        }
+    };
+    match id {
+        TAB_QUEUE => {
+            for row in [3, 8, 13] {
+                stroke(&[(1, row), (3, row)]);
+                stroke(&[(6, row), (15, row)]);
+            }
+        }
+        ID_BTN_IDENTIFY | TAB_SCREENS => {
+            stroke(&[(1, 2), (15, 2), (15, 12), (1, 12), (1, 2)]);
+            stroke(&[(8, 12), (8, 15)]);
+            stroke(&[(4, 15), (12, 15)]);
+        }
+        TAB_AUTOMATION => {
+            for (row, px) in [(3, 5), (8, 11), (13, 6)] {
+                stroke(&[(1, row), (15, row)]);
+                stroke(&[(px, row - 2), (px, row + 2)]);
+            }
+        }
+        TAB_LAST => stroke(&[(0, 9), (4, 9), (6, 2), (10, 14), (12, 7), (16, 7)]),
+        ID_BTN_SAVE => stroke(&[(1, 8), (6, 13), (15, 3)]),
+        ID_BTN_CHECK_UPDATE | ID_BTN_TRAY => {
+            stroke(&[(8, 1), (8, 11)]);
+            stroke(&[(3, 6), (8, 11), (13, 6)]);
+            stroke(&[(1, 15), (15, 15)]);
+        }
+        ID_BTN_RESCAN | ID_BTN_RELOAD => {
+            stroke(&[
+                (14, 6),
+                (11, 2),
+                (5, 2),
+                (1, 6),
+                (1, 10),
+                (5, 14),
+                (11, 14),
+                (14, 11),
+            ]);
+            stroke(&[(9, 6), (14, 6), (14, 1)]);
+        }
+        ID_BTN_PREVIEW => {
+            stroke(&[(1, 8), (6, 3), (10, 3), (15, 8), (10, 13), (6, 13), (1, 8)]);
+            stroke(&[(7, 8), (9, 8)]);
+        }
+        ID_BTN_OPEN_LOG => {
+            stroke(&[(3, 1), (13, 1), (13, 15), (3, 15), (3, 1)]);
+            for row in [5, 8, 11] {
+                stroke(&[(6, row), (10, row)]);
+            }
+        }
+        ID_BTN_UNINSTALL => {
+            stroke(&[(2, 4), (14, 4)]);
+            stroke(&[(6, 1), (10, 1)]);
+            stroke(&[(4, 5), (5, 14), (11, 14), (12, 5)]);
+        }
+        _ => {}
+    }
+    SelectObject(dc, prev);
+    DeleteObject(pen);
+}
+
+unsafe fn paint_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
+    let id = item.CtlID as i32;
+    let dc = item.hDC;
+    let active = ACTIVE_TAB.with(|v| v.get() == id);
+    let fill = if item.itemState & ODS_SELECTED != 0 {
+        YELLOW
+    } else if active || id == ID_BTN_SAVE {
+        ORANGE
+    } else if id == ID_BTN_UNINSTALL {
+        0xd9d9ff
+    } else {
+        WHITE
+    };
+    paint_frame(dc, item.rcItem, fill);
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0);
+    let old = SelectObject(dc, font);
+    SetTextColor(dc, INK);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let text = to_wide_null(&get_ctrl_text(hwnd, id));
+    let mut rect = item.rcItem;
+    let mut measure: RECT = zeroed();
+    DrawTextW(
+        dc,
+        text.as_ptr(),
+        -1,
+        &mut measure,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let gap = 23;
+    if rect.right - rect.left >= measure.right + gap + 10 {
+        button_icon(
+            dc,
+            id,
+            (rect.left + rect.right - measure.right - gap) / 2,
+            (rect.top + rect.bottom - 16) / 2,
+        );
+        rect.left += gap;
+    }
+    DrawTextW(
+        dc,
+        text.as_ptr(),
+        -1,
+        &mut rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if item.itemState & ODS_FOCUS != 0 {
+        rect = item.rcItem;
+        rect.left += 4;
+        rect.right -= 4;
+        rect.top += 4;
+        rect.bottom -= 4;
+        DrawFocusRect(dc, &rect);
+    }
+    SelectObject(dc, old);
 }
 
 fn refresh_controls(
@@ -317,7 +726,7 @@ fn refresh_controls(
     emergency_hotkey: Option<&str>,
 ) {
     let monitors = enumerate_monitors();
-    set_ctrl_text(hwnd, ID_LBL_STATUS, &format!("Status Live: {status_text}"));
+    set_ctrl_text(hwnd, ID_LBL_STATUS, status_text);
     set_ctrl_text(hwnd, ID_EDIT_URL, &config.queue_url);
     set_ctrl_text(
         hwnd,
@@ -334,8 +743,16 @@ fn refresh_controls(
         config.browser_path.as_deref().unwrap_or(&detected_browser),
     );
 
-    set_check(hwnd, ID_RADIO_AUTO, config.monitor_mode == MonitorSelectionMode::AutoSecondary);
-    set_check(hwnd, ID_RADIO_SPEC, config.monitor_mode == MonitorSelectionMode::Specific);
+    set_check(
+        hwnd,
+        ID_RADIO_AUTO,
+        config.monitor_mode == MonitorSelectionMode::AutoSecondary,
+    );
+    set_check(
+        hwnd,
+        ID_RADIO_SPEC,
+        config.monitor_mode == MonitorSelectionMode::Specific,
+    );
 
     let autostart_checked = if crate::config::config_path().exists() {
         config.auto_start && autostart::is_autostart_enabled()
@@ -353,9 +770,9 @@ fn refresh_controls(
         hwnd,
         ID_BTN_PREVIEW,
         if preview_on_primary {
-            "Matikan Preview"
+            "Akhiri pratinjau"
         } else {
-            "Simpan & Preview"
+            "Simpan & pratinjau"
         },
     );
 
@@ -363,7 +780,7 @@ fn refresh_controls(
         set_ctrl_text(
             hwnd,
             ID_LBL_HOTKEY_TITLE,
-            &format!("Pintasan Darurat Aktif: {hk}"),
+            &format!("Pintasan darurat   /   {hk}"),
         );
         set_ctrl_text(
             hwnd,
@@ -406,21 +823,29 @@ fn populate_monitor_combo(hwnd: HWND, monitors: &[MonitorInfo], preferred_id: Op
     unsafe {
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
     }
-    let mut selected_idx: usize = 0;
-    for (idx, m) in monitors.iter().enumerate() {
+    let mut selected_idx = None;
+    for (idx, m) in monitors.iter().filter(|m| !m.is_primary).enumerate() {
         let label = to_wide_null(&m.display_label());
         unsafe {
             SendMessageW(combo, CB_ADDSTRING, 0, label.as_ptr() as LPARAM);
         }
         if preferred_id == Some(m.device_id.as_str())
-            || (preferred_id.is_none() && !m.is_primary)
+            || (preferred_id.is_none() && selected_idx.is_none())
         {
-            selected_idx = idx;
+            selected_idx = Some(idx);
         }
     }
-    if !monitors.is_empty() {
+    if let Some(idx) = selected_idx {
         unsafe {
-            SendMessageW(combo, CB_SETCURSEL, selected_idx, 0);
+            SendMessageW(combo, CB_SETCURSEL, idx, 0);
+        }
+    } else if !monitors.iter().any(|m| !m.is_primary) {
+        let empty = to_wide_null("Belum ada TV terhubung. Layar utama khusus pratinjau.");
+        unsafe {
+            let i = SendMessageW(combo, CB_ADDSTRING, 0, empty.as_ptr() as LPARAM);
+            if i >= 0 {
+                SendMessageW(combo, CB_SETCURSEL, i as usize, 0);
+            }
         }
     }
 }
@@ -482,11 +907,41 @@ fn handle_save(hwnd: HWND) {
     }
 }
 
+fn selected_monitor(hwnd: HWND) -> (Option<String>, Option<String>, HWND) {
+    let sel_idx = unsafe {
+        let combo = GetDlgItem(hwnd, ID_COMBO_MON);
+        SendMessageW(combo, CB_GETCURSEL, 0, 0)
+    };
+
+    DIALOG_STATE.with(|s| {
+        let Ok(borrow) = s.try_borrow() else {
+            return (None, None, 0);
+        };
+        let Some(ref st) = *borrow else {
+            return (None, None, 0);
+        };
+        let mon = if sel_idx >= 0 {
+            st.monitors
+                .iter()
+                .filter(|m| !m.is_primary)
+                .nth(sel_idx as usize)
+        } else {
+            None
+        };
+        (
+            mon.map(|m| m.device_id.clone()),
+            mon.map(|m| m.display_label()),
+            st.host_hwnd,
+        )
+    })
+}
+
 fn save_form_and_apply(hwnd: HWND) -> bool {
     let raw_url = get_ctrl_text(hwnd, ID_EDIT_URL);
     let url = match normalize_and_validate_url(&raw_url) {
         Ok(u) => u,
         Err(e) => {
+            select_tab(hwnd, TAB_QUEUE);
             show_msg(hwnd, "URL Tidak Valid", &e, true);
             return false;
         }
@@ -496,6 +951,7 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
     let health_check_url = match normalize_optional_url(&raw_health) {
         Ok(u) => u,
         Err(e) => {
+            select_tab(hwnd, TAB_QUEUE);
             show_msg(hwnd, "URL Cek API Tidak Valid", &e, true);
             return false;
         }
@@ -507,29 +963,7 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
         MonitorSelectionMode::AutoSecondary
     };
 
-    let sel_idx = unsafe {
-        let combo = GetDlgItem(hwnd, ID_COMBO_MON);
-        SendMessageW(combo, CB_GETCURSEL, 0, 0)
-    };
-
-    let (pref_id, pref_label, host_hwnd) = DIALOG_STATE.with(|s| {
-        let Ok(borrow) = s.try_borrow() else {
-            return (None, None, 0);
-        };
-        let Some(ref st) = *borrow else {
-            return (None, None, 0);
-        };
-        let mon = if sel_idx >= 0 {
-            st.monitors.get(sel_idx as usize)
-        } else {
-            None
-        };
-        (
-            mon.map(|m| m.device_id.clone()),
-            mon.map(|m| m.display_label()),
-            st.host_hwnd,
-        )
-    });
+    let (pref_id, pref_label, host_hwnd) = selected_monitor(hwnd);
 
     let browser_raw = get_ctrl_text(hwnd, ID_EDIT_BROWSER).trim().to_string();
     let browser_path = if browser_raw.is_empty() {
@@ -553,8 +987,8 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
     let cfg = AppConfig {
         queue_url: url,
         monitor_mode: mode,
-        preferred_monitor_id: pref_id,
-        preferred_monitor_label: pref_label,
+        preferred_monitor_id: pref_id.or(existing.preferred_monitor_id),
+        preferred_monitor_label: pref_label.or(existing.preferred_monitor_label),
         auto_start: is_checked(hwnd, ID_CHK_AUTOSTART),
         startup_delay_secs: delay,
         always_on_top: is_checked(hwnd, ID_CHK_ONTOP),
@@ -591,7 +1025,12 @@ fn show_msg(hwnd: HWND, title: &str, body: &str, is_error: bool) {
             hwnd,
             b.as_ptr(),
             t.as_ptr(),
-            MB_OK | if is_error { MB_ICONERROR } else { MB_ICONINFORMATION },
+            MB_OK
+                | if is_error {
+                    MB_ICONERROR
+                } else {
+                    MB_ICONINFORMATION
+                },
         );
     }
 }
@@ -622,6 +1061,62 @@ unsafe extern "system" fn settings_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            let dc = wparam as isize;
+            let mut area: RECT = zeroed();
+            GetClientRect(hwnd, &mut area);
+            paint_block(dc, area, PAPER);
+            paint_block(dc, RECT { bottom: 63, ..area }, INK);
+            paint_block(dc, RECT { bottom: 61, ..area }, ORANGE);
+            paint_tv_mark(dc);
+            paint_frame(
+                dc,
+                RECT {
+                    left: 18,
+                    top: 121,
+                    right: 626,
+                    bottom: 175,
+                },
+                YELLOW,
+            );
+            paint_block(
+                dc,
+                RECT {
+                    left: 21,
+                    top: 191,
+                    right: 629,
+                    bottom: 450,
+                },
+                INK,
+            );
+            paint_frame(
+                dc,
+                RECT {
+                    left: 18,
+                    top: 188,
+                    right: 626,
+                    bottom: 447,
+                },
+                WHITE,
+            );
+            1
+        }
+        WM_CTLCOLORSTATIC => {
+            let dc = wparam as isize;
+            let color = match GetDlgCtrlID(lparam) {
+                BRAND => ORANGE,
+                ID_LBL_STATUS => YELLOW,
+                _ => WHITE,
+            };
+            SetBkColor(dc, color);
+            SetTextColor(dc, INK);
+            SetDCBrushColor(dc, color);
+            GetStockObject(DC_BRUSH as i32)
+        }
+        WM_DRAWITEM if lparam != 0 => {
+            paint_button(hwnd, &*(lparam as *const DRAWITEMSTRUCT));
+            1
+        }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as i32;
             let host_hwnd = DIALOG_STATE.with(|s| {
@@ -631,6 +1126,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     .unwrap_or(0)
             });
             match id {
+                TAB_QUEUE..=TAB_LAST => select_tab(hwnd, id),
                 ID_BTN_SAVE => handle_save(hwnd),
                 ID_BTN_TRAY => {
                     ShowWindow(hwnd, SW_HIDE);
@@ -638,8 +1134,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_RESCAN => {
                     let mons = enumerate_monitors();
                     let count = mons.len();
-                    let cfg = AppConfig::load();
-                    populate_monitor_combo(hwnd, &mons, cfg.preferred_monitor_id.as_deref());
+                    let preferred = selected_monitor(hwnd)
+                        .0
+                        .filter(|id| mons.iter().any(|m| !m.is_primary && m.device_id == *id))
+                        .or_else(|| AppConfig::load().preferred_monitor_id);
+                    populate_monitor_combo(hwnd, &mons, preferred.as_deref());
                     DIALOG_STATE.with(|s| {
                         if let Ok(mut b) = s.try_borrow_mut() {
                             if let Some(ref mut st) = *b {
@@ -698,12 +1197,8 @@ unsafe extern "system" fn settings_wnd_proc(
                                 "Pengaturan telah disimpan.\nPeringatan: Pintasan darurat global tidak terdaftar, sehingga Always on Top dinonaktifkan otomatis selama Preview.\nKlik OK untuk lanjut Preview (tutup lewat Alt+F4, Alt+Tab, atau System Tray), atau Batal.".to_string(),
                             ),
                         };
-                        let confirmed = confirm_msg(
-                            hwnd,
-                            "Konfirmasi Preview Layar Utama",
-                            &body,
-                            is_warn,
-                        );
+                        let confirmed =
+                            confirm_msg(hwnd, "Konfirmasi Preview Layar Utama", &body, is_warn);
                         let hide_gen_after = DIALOG_STATE.with(|s| {
                             s.try_borrow()
                                 .ok()
@@ -762,7 +1257,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_OPEN_LOG => {
                     let log_file = crate::logger::legacy_log_path();
                     if log_file.exists() {
-                        let _ = std::process::Command::new("notepad.exe").arg(&log_file).spawn();
+                        let _ = std::process::Command::new("notepad.exe")
+                            .arg(&log_file)
+                            .spawn();
                     } else {
                         let dir = crate::logger::logs_dir();
                         let _ = std::fs::create_dir_all(&dir);
@@ -779,5 +1276,64 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_controls_have_unique_ids() {
+        let mut seen = std::collections::HashSet::new();
+        for page in PAGES {
+            assert!(!page.is_empty());
+            for id in page {
+                assert!(seen.insert(*id));
+                assert!(!(TAB_QUEUE..=TAB_LAST).contains(id));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn changing_tabs_preserves_edits() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        open_or_focus_settings(
+            0,
+            &AppConfig::default(),
+            "Menunggu TV terhubung",
+            false,
+            Some("Ctrl + Alt + Shift + S"),
+        );
+        let hwnd = DIALOG_STATE.with(|slot| slot.borrow().as_ref().unwrap().hwnd);
+        set_ctrl_text(hwnd, ID_EDIT_URL, "http://localhost/antrean");
+        for page in [0, 1, 2, 3, 0] {
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, (TAB_QUEUE + page) as usize, 0);
+                for (index, ids) in PAGES.iter().enumerate() {
+                    for &id in *ids {
+                        let child = GetDlgItem(hwnd, id);
+                        assert_ne!(child, 0);
+                        assert_eq!(IsWindowVisible(child) != 0, index == page as usize);
+                    }
+                }
+                if std::env::var_os("SIGITA_TEST_SHOW_TABS").is_some() {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        DispatchMessageW, PeekMessageW, PM_REMOVE,
+                    };
+                    let start = std::time::Instant::now();
+                    let mut msg = zeroed();
+                    while start.elapsed().as_millis() < 1400 {
+                        while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                            DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        assert_eq!(get_ctrl_text(hwnd, ID_EDIT_URL), "http://localhost/antrean");
+        destroy_settings_if_open();
     }
 }

@@ -1,31 +1,59 @@
 # Sigita Display
 
-Aplikasi desktop Windows (Rust) untuk menampilkan website antrian local network ke **second screen** secara otomatis, stabil lintas **Motherboard (iGPU)** maupun **VGA External (dedicated / USB-HDMI)**, berjalan di **System Tray**, dan **100% bebas UAC / Administrator**.
+Tampilkan antrean dari SIMRS di TV ruang tunggu sambil petugas tetap bekerja di layar utama. Sigita Display berjalan di Windows dari satu file `sigita-display.exe` tanpa memerlukan hak Administrator.
 
-Proyek ini dikemas menjadi **1 file tunggal (`dist\sigita-display.exe`)** yang otomatis mendeteksi spesifikasi PC saat dijalankan:
+![Tab Antrean dengan kolom alamat halaman, API opsional, dan sakelar untuk menampilkan antrean di TV](docs/screenshots/Sigita-Antrean.png)
+
+## Mulai menggunakan Sigita Display
+
+1. Sambungkan TV ke komputer. Tekan **Windows + P** lalu pilih **Extend (Perluas)** agar TV dan layar petugas bisa menampilkan isi yang berbeda.
+2. Jalankan `sigita-display.exe`. Di tab **Antrean**, isi alamat halaman antrean, misalnya `http://192.168.1.10:8080/antrian`. Isi alamat API hanya jika data antrean diperbarui melalui alamat terpisah yang bisa diakses langsung.
+3. Buka **Layar** dan klik **Identifikasi layar**. Pilih **Otomatis** untuk satu TV, atau **Pilih sendiri** jika ada beberapa layar tambahan.
+4. Klik **Simpan & terapkan**. Perubahan dari semua tab disimpan bersama. Pilih **Tutup ke tray** agar aplikasi tetap berjalan.
+
+> **Hanya ada satu layar?** Gunakan **Layar → Simpan & pratinjau** untuk menguji tampilan. Setelah dikonfirmasi, pratinjau menggunakan layar utama. Jika antrean menutupi pekerjaan petugas, gunakan pintasan darurat yang tertera di tab **Otomatis**.
+
+## Panduan tab pengaturan
+
+| Layar | Otomatis |
+| --- | --- |
+| [![Tab Layar untuk memilih TV dan menguji tampilan](docs/screenshots/Sigita-Layar.png)](docs/screenshots/Sigita-Layar.png) | [![Tab Otomatis dengan sakelar, pengatur jeda, dan pintasan darurat](docs/screenshots/Sigita-Otomatis.png)](docs/screenshots/Sigita-Otomatis.png) |
+| Cari ulang TV setelah kabel dipasang, kenali nomor layar, atau jalankan pratinjau. | Atur aplikasi saat masuk Windows, jeda mulai, sambung ulang, mode selalu di atas, dan pencegahan layar tidur. |
+
+| Diagnostik | Edisi Legacy |
+| --- | --- |
+| [![Tab Diagnostik dengan log aplikasi dan tindakan pemeliharaan](docs/screenshots/Sigita-Diagnostik.png)](docs/screenshots/Sigita-Diagnostik.png) | [![Pengaturan Legacy dengan empat tab yang sama](docs/screenshots/Sigita-Legacy.png)](docs/screenshots/Sigita-Legacy.png) |
+| Perbarui log, buka folder log, atau bersihkan log. Tombol **Hapus aplikasi** memerlukan konfirmasi. | Tata letak menggunakan kontrol Windows. Di **Diagnostik**, pilih lokasi browser jika perlu, buka log, atau hapus aplikasi. |
+
+Klik gambar untuk melihat ukuran penuh. Tangkapan layar diambil dari jendela pengaturan Windows dalam sesi uji terpisah. Status TV, jumlah layar, dan pintasan darurat mengikuti kondisi komputer saat aplikasi dijalankan.
+
+## Pemilihan engine
+
+Launcher memilih engine saat aplikasi dijalankan.
 
 | Hasil Deteksi Otomatis | Engine yang Dijalankan | UI Pengaturan | Display Engine |
 |---|---|---|---|
 | **Windows 10 (1809+) / Windows 11** + WebView2 + GPU DirectX 11 | **Modern Engine** | **GPUI Kit (`gpui-kit`)** | Embedded WebView2 (Edge Chromium) |
 | **Windows 7 SP1 / Windows 8 / Windows 10 v1507–1803** / tanpa WebView2 / VGA tua | **Legacy Engine** | Native Win32 GUI (zero DX11) | Chrome / Edge / Chromium Kiosk terkelola |
 
-Opsi CLI diagnostik/override (opsional untuk teknisi IT):
+Teknisi dapat menjalankan opsi berikut dari terminal.
+
 - `sigita-display.exe --diagnose` — menampilkan hasil deteksi OS, WebView2, DirectX 11, dan engine yang terpilih.
 - `sigita-display.exe --force-legacy` / `--force-modern` — memaksa engine tertentu untuk testing.
 
 ## Fitur Utama
 
 - **Embedded WebView2 (Edge Chromium):** Borderless fullscreen di second screen, tersembunyi dari Taskbar & Alt-Tab, tidak mencuri fokus dari layar utama kasir/loket.
-- **Autoplay Audio & Anti-Throttle:** Mengaktifkan `--autoplay-policy=no-user-gesture-required` agar suara panggilan antrian/TTS langsung berbunyi tanpa perlu klik, serta menonaktifkan background throttling Chromium.
-- **Auto-Reconnect LAN:** Jika PC baru menyala dan jaringan lokal/server antrian belum siap, layar menampilkan status *Menghubungkan ke Server Antrian...* dan otomatis mencoba ulang berkala.
+- **Autoplay Audio & Anti-Throttle:** Mengaktifkan `--autoplay-policy=no-user-gesture-required` agar suara panggilan antrean/TTS langsung berbunyi tanpa perlu klik, serta menonaktifkan background throttling Chromium.
+- **Auto-Reconnect LAN:** Jika PC baru menyala dan jaringan lokal/server antrean belum siap, layar menampilkan status *Menghubungkan ke Server Antrian...* dan otomatis mencoba ulang berkala.
 - **Multi-GPU & Hot-Plug Safe:** Mendeteksi semua monitor lintas iGPU Motherboard dan VGA External menggunakan Windows CCD DisplayConfig (`QueryDisplayConfig`) + `EnumDisplayMonitors`, menampilkan nama GPU & konektor (`HDMI`, `VGA`, `DisplayPort`, `USB`), dilengkapi tombol **Identifikasi Layar**.
-- **Proteksi Layar Utama:** Jika TV/monitor kedua mati atau kabelnya dicabut, display antrian otomatis disembunyikan (tidak pernah lompat menutupi layar kerja utama). Tersedia tombol manual **Preview di Layar Utama** khusus untuk testing.
-- **Pintasan Darurat Global (`Ctrl + Alt + Shift + S`):** Jika tampilan antrian salah monitor atau menutupi layar kasir saat **Always on Top** aktif, tekan **`Ctrl + Alt + Shift + S`** kapan saja untuk langsung menyembunyikan layar antrian (nonaktif persisten sehingga tidak muncul otomatis lagi) dan membuka jendela **Pengaturan**.
+- **Proteksi Layar Utama:** Jika TV/monitor kedua mati atau kabelnya dicabut, display antrean otomatis disembunyikan (tidak pernah lompat menutupi layar kerja utama). Tersedia tombol manual **Simpan & pratinjau** khusus untuk testing.
+- **Pintasan darurat.** Tekan **Ctrl + Alt + Shift + S** untuk menyembunyikan antrean dan membuka pengaturan. Jika kombinasi itu tidak tersedia, aplikasi mencoba **Ctrl + Alt + Shift + H**. Periksa pintasan aktif di tab **Otomatis**.
 - **System Tray Aktif:** Ikon indikator warna live (Hijau = Aktif, Kuning = Menunggu/Reconnect, Abu = Nonaktif, Merah = Error), otomatis muncul kembali jika `explorer.exe` restart (`TaskbarCreated`).
 - **Auto-Start & Uninstall 100% Bebas UAC:**
   - Embedded manifest `asInvoker` + `PerMonitorV2`.
   - Auto-start via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` dengan opsi jeda startup agar driver VGA & LAN siap.
-  - Terdaftar di **Windows Settings → Apps → Installed Apps** (`HKCU\...\Uninstall\SigitaDisplay`) dan memiliki tombol **Uninstall Aplikasi** di UI Pengaturan GPUI.
+  - Terdaftar di **Windows Settings → Apps → Installed Apps** (`HKCU\...\Uninstall\SigitaDisplay`) dan memiliki tombol **Hapus aplikasi** di tab **Diagnostik**.
 
 ## Build Windows (1 Perintah)
 
@@ -55,16 +83,6 @@ cargo +1.77.2 build --release
 # Output: legacy\target\release\sigita-display-legacy.exe
 ```
 
-## Cara Pakai & Deployment
-
-1. Salin `sigita-display.exe` ke komputer target (folder mana saja — tidak perlu Administrator).
-2. Jalankan `sigita-display.exe`:
-   - Pada pemakaian pertama (URL belum diisi), jendela **Pengaturan — Sigita Display** (GPUI Kit) langsung terbuka.
-   - Masukkan URL website antrian lokal (misal `http://192.168.1.10:8080/antrian`).
-   - Pilih mode **Otomatis Second Screen** (disarankan) atau pilih monitor spesifik, lalu klik **Simpan & Terapkan**.
-3. Menutup jendela Pengaturan (`X` atau **Tutup ke Tray**) akan menyembunyikannya ke System Tray sementara display antrian tetap berjalan.
-4. Saat komputer reboot, aplikasi otomatis berjalan di System Tray (`--autostart`) dan langsung menampilkan website antrian ke second screen tanpa memunculkan UAC.
-
 ## Lokasi Penyimpanan Data (Per-User, Bebas Permission Error)
 
 - Konfigurasi: `%APPDATA%\sigita-display\config.json`
@@ -72,13 +90,15 @@ cargo +1.77.2 build --release
 
 ## Update Manual (dari GitHub Releases)
 
-Sigita Display **tidak pernah melakukan auto-update di background** agar layar antrian tidak pernah terganggu. Untuk mengecek update secara manual:
-- Klik tombol **Cek Update** di jendela Pengaturan (GPUI maupun Legacy), atau
+Sigita Display **tidak pernah melakukan auto-update di background** agar layar antrean tidak pernah terganggu. Untuk memeriksa pembaruan, pilih salah satu cara berikut.
+
+- Klik tombol **Cek pembaruan** di jendela Pengaturan (GPUI maupun Legacy), atau
 - Klik kanan ikon System Tray → **Cek Update (Manual)...**
 
-Keamanan & keandalan proses update:
-- Berjalan di proses terisolasi (`--check-update`), sehingga gangguan internet/GitHub tidak akan memengaruhi atau membuat crash layar antrian.
-- Selama unduhan berlangsung, display antrian tetap aktif penuh.
+## Verifikasi pembaruan
+
+- Berjalan di proses terisolasi (`--check-update`), sehingga gangguan internet/GitHub tidak akan memengaruhi atau membuat crash layar antrean.
+- Selama unduhan berlangsung, display antrean tetap aktif penuh.
 - Memverifikasi **ukuran file + header PE (`MZ`) + SHA-256 checksum** terhadap asset `.sha256` dari GitHub Releases.
 - Menjalankan binary baru dari staging (`--swap-update`) untuk memastikan kompatibilitas OS sebelum mengganti `.exe` lama, memakai **backup `.bak` + rollback otomatis** jika terjadi kegagalan.
 
@@ -95,7 +115,8 @@ Atau jalankan manual lewat tab **Actions → Release Sigita Display → Run work
 
 ## Uninstall (Bebas UAC)
 
-Pilih salah satu cara berikut:
-- Klik **Uninstall Aplikasi** di pojok kiri bawah jendela Pengaturan GPUI, lalu konfirmasi.
+Pilih salah satu cara berikut.
+
+- Klik **Diagnostik → Hapus aplikasi**, lalu konfirmasi.
 - Buka **Windows Settings → Apps → Installed Apps → Sigita Display → Uninstall**.
 - Atau jalankan dari terminal: `sigita-display.exe --uninstall`.

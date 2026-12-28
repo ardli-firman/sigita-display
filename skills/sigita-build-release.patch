@@ -1,0 +1,83 @@
+--- a/.agents/skills/sigita-build-release/SKILL.md
++++ b/.agents/skills/sigita-build-release/SKILL.md
+@@ -9,6 +9,8 @@
+ 
+ # Sigita Display — Build, Smoke Test & Release Runbook
+ 
++For settings, icons, typography, desktop alerts or screenshots, follow [Sigita UI](../../../skills/sigita-ui/SKILL.md). Follow AGENTS.md for independent read-only review before completion. Only bump versions, push commits, create tags or publish when requested.
++
+ ## 1. Run All Unit Tests (3 Crates)
+ 
+ Always check `$LASTEXITCODE` after each crate so failures are never masked in PowerShell:
+@@ -16,10 +18,16 @@
+ ```powershell
+ cargo test
+ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+-cargo +1.77.2 test --manifest-path legacy/Cargo.toml
+-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+-cargo +1.77.2 test --manifest-path launcher/Cargo.toml
+-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++Push-Location legacy
++try {
++    cargo +1.77.2 test
++    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++} finally { Pop-Location }
++Push-Location launcher
++try {
++    cargo +1.77.2 test
++    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
++} finally { Pop-Location }
+ ```
+ 
+ ## 2. Rebuild Universal Single-EXE (`dist/sigita-display.exe`)
+@@ -37,16 +45,16 @@
+ 
+ ## 3. Isolated Live Windows Smoke Test
+ 
+-When testing `dist\sigita-display.exe` live on Windows without polluting user config/registry:
++Use a dedicated test account or VM for host tests. Redirecting APPDATA does not isolate HKCU, mutexes, hotkeys or named pipes. Check for existing instances and verify test process ownership before any IPC.
+ 
+ 1. Create temp `APPDATA` and `LOCALAPPDATA` directories under `$env:TEMP` and pass them via `ProcessStartInfo.EnvironmentVariables`.
+-2. Write `config.json` with `"auto_start": false` using `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` (no UTF-8 BOM!).
++2. Write `%APPDATA%\sigita-display\config.json` with a valid `queue_url` pointing at a local test server and `"auto_start": false` using `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` (no UTF-8 BOM!).
+-3. Launch with `--force-modern --autostart` (avoids spawning the GPUI Settings window) or `--force-legacy --autostart`, and optionally set `SIGITA_UPDATE_READY_TOKEN` to verify `updates\ready_ack.txt`.
++3. Launch with `--force-modern --autostart` (avoids spawning the GPUI Settings window) or `--force-legacy --autostart`, and optionally set `SIGITA_UPDATE_READY_TOKEN` to verify the four fields `token|version|pid|state` in `updates\ready_ack.txt` against the test token, version, live host and expected state.
+ 4. Communicate with the Modern Host over Named Pipe `\\.\pipe\SigitaDisplayIpcV1` using raw UTF-8 JSON commands:
+    - `{"cmd":"get_status"}`
+    - `{"cmd":"set_preview_primary","enabled":true}` / `false`
+    - `{"cmd":"quit"}`
+-5. In `finally`, kill any leftover `sigita-display*` processes, remove any test `HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\SigitaDisplay` value, and delete the temp directory.
++5. In `finally`, request graceful shutdown of the verified test host. Stop only surviving processes proven to belong to this run. Preserve existing registry values and remove only test-created data under the verified temporary directory.
+ 
+ ## 4. Version Bump & GitHub Release (`vX.Y.Z`)
+ 
+@@ -54,20 +62,28 @@
+ 
+ 1. Update `version = "X.Y.Z"` in `Cargo.toml`, `legacy/Cargo.toml`, and `launcher/Cargo.toml`.
+ 2. Run all 3 `cargo test` commands (this also refreshes all 3 `Cargo.lock` files).
+-3. Commit and push to `main`:
++3. Rebuild via section 2, check the diff and ensure the reviewed changes are committed before tagging. Commit and push to `main`:
+    ```powershell
+    git add Cargo.toml Cargo.lock legacy/Cargo.toml legacy/Cargo.lock launcher/Cargo.toml launcher/Cargo.lock
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git commit -m "chore(release): bump version to X.Y.Z"
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git push origin main
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ```
+ 4. Create and push annotated tag `vX.Y.Z` to trigger `.github/workflows/release.yml`:
+    ```powershell
+    git tag -a vX.Y.Z -m "Release Sigita Display vX.Y.Z"
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    git push origin vX.Y.Z
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ```
+ 5. Monitor CI and verify published release assets (`sigita-display.exe`, `sigita-display.exe.sha256`, `update-manifest.json`):
+    ```powershell
+    gh run list --repo ardli-firman/sigita-display --limit 5
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    gh run watch <run-id> --repo ardli-firman/sigita-display --exit-status
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    gh release view vX.Y.Z --repo ardli-firman/sigita-display
++   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    ```

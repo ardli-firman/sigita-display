@@ -7,13 +7,95 @@ use gpui_kit::{
         input::{Input, InputState},
         scroll::ScrollableElement as _,
         switch::Switch,
-        ActiveTheme as _, Sizable as _, StyledExt as _,
+        Icon, Sizable as _, StyledExt as _, Theme, ThemeMode,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
 use crate::app_info;
+use gpui_kit::assets::IconName as Glyph;
+
+const INK: u32 = 0x20201e;
+const ORANGE: u32 = 0xff832b;
+const PAPER: u32 = 0xfff9ea;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Queue,
+    Screens,
+    Automation,
+    Diagnostics,
+}
+
+// A small TV test pattern, drawn with GPUI primitives at the current scale.
+fn tv_mark() -> impl IntoElement {
+    div()
+        .size(px(44.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .bg(rgb(INK))
+        .rounded_md()
+        .child(
+            div().flex().rounded_sm().overflow_hidden().children(
+                [PAPER, 0xffd34e, 0x76dfbb, ORANGE]
+                    .into_iter()
+                    .map(|color| div().w(px(7.)).h(px(18.)).bg(rgb(color))),
+            ),
+        )
+        .child(div().w(px(4.)).h(px(3.)).bg(rgb(PAPER)))
+        .child(div().w(px(14.)).h(px(2.)).bg(rgb(PAPER)))
+}
+
+fn settings_panel() -> Div {
+    div()
+        .w_full()
+        .p_4()
+        .flex_shrink_0()
+        .rounded_md()
+        .bg(rgb(0xffffff))
+        .shadow(hard_shadow())
+        .border_2()
+        .border_color(rgb(INK))
+        .flex()
+        .flex_col()
+}
+
+fn hard_shadow() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        inset: false,
+        color: rgb(INK).into(),
+        offset: point(px(3.), px(3.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+    }]
+}
+
+fn configure_palette(cx: &mut App) {
+    Theme::change(ThemeMode::Light, None, cx);
+    Theme::update(cx, |theme| {
+        theme.radius = px(5.);
+        theme.radius_lg = px(7.);
+        // DirectWrite groups Arial Black under Arial at weight 900.
+        theme.font_family = "Arial".into();
+        let c = &mut theme.colors;
+        c.background = rgb(0xffffff).into();
+        c.foreground = rgb(INK).into();
+        c.primary = rgb(ORANGE).into();
+        c.primary_foreground = rgb(INK).into();
+        c.primary_hover = rgb(0xffa459).into();
+        c.primary_active = rgb(0xf3761a).into();
+        c.secondary = rgb(0xffffff).into();
+        c.secondary_hover = rgb(0xffedca).into();
+        c.secondary_foreground = rgb(INK).into();
+        c.border = rgb(INK).into();
+        c.input = rgb(INK).into();
+        c.ring = rgb(0xbc4804).into();
+    });
+}
+
 use crate::autostart;
 use crate::config::{
     normalize_and_validate_url, normalize_optional_url, AppConfig, DisplayStateKind,
@@ -28,15 +110,27 @@ pub fn run_settings_window() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            configure_palette(cx);
 
-            let bounds = Bounds::centered(None, size(px(820.0), px(760.0)), cx);
+            let desired = size(px(840.), px(650.));
+            let available = cx
+                .primary_display()
+                .map(|d| d.visible_bounds().size)
+                .unwrap_or(desired);
+            let initial = size(
+                desired.width.min((available.width - px(24.)).max(px(660.))),
+                desired
+                    .height
+                    .min((available.height - px(72.)).max(px(480.))),
+            );
+            let bounds = Bounds::centered(None, initial, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SETTINGS_WINDOW_TITLE.into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(700.0), px(600.0))),
+                window_min_size: Some(size(px(660.0), px(480.0))),
                 ..Default::default()
             };
 
@@ -75,6 +169,7 @@ struct ToastNotice {
 }
 
 struct SettingsView {
+    page: Page,
     config: AppConfig,
     monitors: Vec<MonitorInfo>,
     status: RuntimeStatus,
@@ -108,7 +203,7 @@ impl SettingsView {
         let initial_health_url = config.health_check_url.clone().unwrap_or_default();
         let health_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Opsional: http://192.168.1.10:8080/api/nomor-antrian (kosong = cek URL utama)")
+                .placeholder("Kosongkan untuk hanya memeriksa alamat utama")
                 .default_value(initial_health_url)
         });
 
@@ -171,6 +266,7 @@ impl SettingsView {
         .detach();
 
         Self {
+            page: Page::Queue,
             config,
             monitors,
             status,
@@ -323,7 +419,10 @@ impl SettingsView {
             Err(e) => self.show_toast(
                 ModalTone::Error,
                 "Gagal Membuka Folder Log",
-                format!("Tidak dapat membuka Explorer ({e}). Path: {}", dir.display()),
+                format!(
+                    "Tidak dapat membuka Explorer ({e}). Path: {}",
+                    dir.display()
+                ),
                 cx,
             ),
         }
@@ -356,6 +455,7 @@ impl SettingsView {
         let normalized_url = match normalize_and_validate_url(&raw_url) {
             Ok(u) => u,
             Err(e) => {
+                self.select_page(Page::Queue);
                 self.show_toast(
                     ModalTone::Error,
                     "URL Website Tidak Valid",
@@ -370,6 +470,7 @@ impl SettingsView {
         let normalized_health = match normalize_optional_url(&raw_health) {
             Ok(u) => u,
             Err(e) => {
+                self.select_page(Page::Queue);
                 self.show_toast(
                     ModalTone::Error,
                     "URL Cek Data/API Tidak Valid",
@@ -443,7 +544,7 @@ impl SettingsView {
         }
         self.show_toast(
             ModalTone::Info,
-            "Identifikasi Layar Aktif",
+            "Identifikasi layar Aktif",
             "Nomor layar, resolusi, dan info GPU ditampilkan di setiap monitor selama 4 detik.",
             cx,
         );
@@ -481,6 +582,7 @@ impl SettingsView {
             let normalized_url = match normalize_and_validate_url(&raw_url) {
                 Ok(u) => u,
                 Err(e) => {
+                    self.select_page(Page::Queue);
                     self.show_toast(
                         ModalTone::Error,
                         "URL Belum Valid untuk Preview",
@@ -495,6 +597,7 @@ impl SettingsView {
             let normalized_health = match normalize_optional_url(&raw_health) {
                 Ok(u) => u,
                 Err(e) => {
+                    self.select_page(Page::Queue);
                     self.show_toast(
                         ModalTone::Error,
                         "URL Cek Data/API Tidak Valid",
@@ -718,9 +821,7 @@ impl SettingsView {
             | DisplayStateKind::Reconnecting => {
                 (rgb(0xfef3c7).into(), rgb(0x92400e).into(), "MENUNGGU")
             }
-            DisplayStateKind::WebViewError => {
-                (rgb(0xfee2e2).into(), rgb(0x991b1b).into(), "ERROR")
-            }
+            DisplayStateKind::WebViewError => (rgb(0xfee2e2).into(), rgb(0x991b1b).into(), "ERROR"),
             DisplayStateKind::Hidden | DisplayStateKind::NoUrl => {
                 (rgb(0xe2e8f0).into(), rgb(0x334155).into(), "NONAKTIF")
             }
@@ -740,42 +841,65 @@ fn fetch_live_status() -> RuntimeStatus {
     RuntimeStatus::load_snapshot().unwrap_or_default()
 }
 
-impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.pending_modal_focus {
-            self.pending_modal_focus = false;
-            if self.modal.is_some() {
-                window.focus(&self.modal_focus, cx);
-            }
-        }
-        let theme = cx.theme();
-        let bg = theme.background;
-        let card_bg = theme.secondary;
-        let border = theme.border;
-        let fg = theme.foreground;
-        let muted = theme.muted_foreground;
+impl SettingsView {
+    fn select_page(&mut self, page: Page) {
+        self.page = page;
+        self.confirm_uninstall = false;
+    }
 
-        let (badge_bg, badge_fg, badge_label) = self.status_badge_colors();
+    fn queue_page(&self, cx: &mut Context<Self>) -> Div {
+        let border: Hsla = rgb(INK).into();
+        let muted: Hsla = rgb(0x43413d).into();
+
+        settings_panel()
+            .gap_2p5()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BLACK)
+                    .child("Alamat halaman antrean"),
+            )
+            .child(Input::new(&self.url_input).cleanable(true))
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(px(16.)).font_semibold()
+                    .child("Alamat API SIMRS (opsional)"),
+            )
+            .child(Input::new(&self.health_url_input).cleanable(true))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("Isi jika data antrean berasal dari alamat lain. Suara panggilan diputar otomatis."),
+            )
+            .child(div().mt_2().pt_3().border_t_1().border_color(border)
+            .child(setting_toggle_row(
+                "sw-enabled",
+                "Tampilkan antrean di TV",
+                "Tampilkan otomatis saat layar tambahan terhubung.",
+                self.config.display_enabled,
+                muted,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.config.display_enabled = *checked;
+                    cx.notify();
+                }),
+            )))
+    }
+
+    fn screens_page(&self, cx: &mut Context<Self>) -> Div {
+        let border: Hsla = rgb(INK).into();
+        let muted: Hsla = rgb(0x43413d).into();
+        let bg: Hsla = rgb(PAPER).into();
+        let target = crate::monitor::resolve_target_monitor(&self.monitors, &self.config, false);
         let is_auto_mode = self.config.monitor_mode == MonitorSelectionMode::AutoSecondary;
         let preview_on = self.status.preview_on_primary;
 
-        div()
-            .id("settings-root")
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(bg)
-            .text_color(fg)
-            // === TOP HEADER ===
+        settings_panel()
+            .gap_3()
             .child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
-                    .px_5()
-                    .py_3p5()
-                    .border_b_1()
-                    .border_color(border)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -789,34 +913,13 @@ impl Render for SettingsView {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_semibold()
-                                            .child(app_info::APP_NAME),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_md()
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(border)
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("v{}", app_info::APP_VERSION)),
-                                    ),
+                                    .text_lg().font_weight(gpui::FontWeight::BLACK).child("Layar tujuan"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(muted)
-                                    .child("Second Screen Antrian Local Network • Multi-GPU Safe • Bebas UAC"),
+                                    .child("Pilih TV untuk ruang tunggu. Layar utama khusus untuk pratinjau."),
                             ),
                     )
                     .child(
@@ -826,9 +929,584 @@ impl Render for SettingsView {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("btn-identify")
+                                    .small()
+                                    .icon(Icon::new(Glyph::Frame)).label("Identifikasi layar")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.trigger_identify(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-rescan-mon")
+                                    .small()
+                                    .icon(Icon::new(Glyph::RefreshCw)).label("Cari ulang")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_monitors_and_status(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Mode Selection Buttons
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("mode-auto-sec")
+                            .small()
+                            .when(is_auto_mode, |b| b.primary())
+                            .label("Otomatis (disarankan)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.monitor_mode =
+                                    MonitorSelectionMode::AutoSecondary;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("mode-specific")
+                            .small()
+                            .when(!is_auto_mode, |b| b.primary())
+                            .label("Pilih sendiri")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.monitor_mode =
+                                    MonitorSelectionMode::Specific;
+                                if this.config.preferred_monitor_id.is_none() {
+                                    if let Some(m) = this
+                                        .monitors
+                                        .iter()
+                                        .find(|m| !m.is_primary)
+
+                                    {
+                                        this.config.preferred_monitor_id =
+                                            Some(m.device_id.clone());
+                                        this.config.preferred_monitor_label =
+                                            Some(m.display_label());
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            // Monitor List Cards
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(self.monitors.iter().map(|m| {
+                        let primary = m.is_primary;
+                        let selected = !primary && !is_auto_mode
+                            && self.config.preferred_monitor_id.as_deref()
+                                == Some(m.device_id.as_str());
+                        let is_auto_target = is_auto_mode && target.as_ref().is_some_and(|t| t.device_id == m.device_id);
+                        let dev_id = m.device_id.clone();
+                        let dev_label = m.display_label();
+                        let role_text = if m.is_primary {
+                            "LAYAR UTAMA"
+                        } else {
+                            "LAYAR TAMBAHAN"
+                        };
+                        let role_bg = if m.is_primary {
+                            rgb(0xdbeafe)
+                        } else {
+                            rgb(0xd1fae5)
+                        };
+                        let role_fg = if m.is_primary {
+                            rgb(0x1e40af)
+                        } else {
+                            rgb(0x065f46)
+                        };
+                        let border_col = if selected || is_auto_target {
+                            rgb(0x98400e).into()
+                        } else {
+                            border
+                        };
+
+                        div()
+                            .id(SharedString::from(format!(
+                                "mon-card-{}",
+                                m.index
+                            )))
+                            .w_full()
+                            .p_3()
+                            .rounded_md()
+                            .bg(bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .when(!primary, |el| el.cursor_pointer())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+if primary { return; }
+                                this.config.monitor_mode =
+                                    MonitorSelectionMode::Specific;
+                                this.config.preferred_monitor_id =
+                                    Some(dev_id.clone());
+                                this.config.preferred_monitor_label =
+                                    Some(dev_label.clone());
+                                cx.notify();
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_size(px(16.))
+                                                    .font_semibold()
+                                                    .child(format!(
+                                                        "Layar {} — {}",
+                                                        m.index, m.friendly_name
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(role_bg)
+                                                    .text_color(role_fg)
+                                                    .text_size(px(13.))
+                                                    .font_semibold()
+                                                    .child(role_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(format!(
+                                                "{}x{} @ {} DPI • {} • {} ({})",
+                                                m.rect.width(),
+                                                m.rect.height(),
+                                                m.dpi,
+                                                m.connector,
+                                                m.adapter_name,
+                                                m.gpu_hint
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(if selected || is_auto_target {
+                                        rgb(0x98400e).into()
+                                    } else {
+                                        muted
+                                    })
+                                    .child(if primary { "Khusus pratinjau" } else if selected {
+                                        "Dipilih"
+                                    } else if is_auto_target {
+                                        "Target Auto"
+                                    } else {
+                                        "Klik untuk pilih"
+                                    }),
+                            )
+                    })),
+            )
+            // Preview di Layar Utama row
+            .child(
+                div()
+                    .w_full()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child("Pratinjau di layar utama"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("Uji antrean di layar utama. Pengaturan akan disimpan sebelum pratinjau."),
+                            ),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-preview-primary")
+                                .small()
+                                .when(preview_on, |b| b.warning())
+                                .icon(Icon::new(if preview_on { Glyph::EyeOff } else { Glyph::Eye })).label(if preview_on {
+                                    "Akhiri pratinjau"
+                                } else {
+                                    "Simpan & pratinjau"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_preview_primary(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+    }
+
+    fn automation_page(&self, cx: &mut Context<Self>) -> Div {
+        let border: Hsla = rgb(INK).into();
+        let muted: Hsla = rgb(0x43413d).into();
+
+        settings_panel()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg().font_weight(gpui::FontWeight::BLACK).child("Pengaturan otomatis"),
+            )
+
+                .child(div().flex().w_full().gap_4()
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_3()
+            // Toggle Auto-Start
+            .child(setting_toggle_row(
+                "sw-autostart",
+                "Mulai bersama Windows",
+                "Jalankan aplikasi saat petugas masuk.",
+                self.config.auto_start,
+                muted,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.config.auto_start = *checked;
+                    cx.notify();
+                }),
+            ))
+            // Toggle Prevent Sleep
+            .child(setting_toggle_row(
+                "sw-sleep",
+                "Jaga layar tetap menyala",
+                "Cegah mode tidur saat antrean tampil.",
+                self.config.prevent_sleep,
+                muted,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.config.prevent_sleep = *checked;
+                    cx.notify();
+                }),
+            ))
+            // Toggle Always on Top
+            .child(setting_toggle_row(
+                "sw-ontop",
+                "Selalu di atas aplikasi lain",
+
+                "Jaga antrean tetap terlihat di depan aplikasi lain.",
+                self.config.always_on_top,
+                muted,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.config.always_on_top = *checked;
+                    cx.notify();
+                }),
+            ))
+
+                    )
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_4()
+                        .pl_4().border_l_1().border_color(border)
+            // Startup Delay stepper
+            .child(setting_stepper_row(
+                "step-delay",
+                "Jeda saat mulai",
+                "Tunggu TV dan jaringan siap.",
+                self.config.startup_delay_secs,
+                "detik",
+                muted,
+                border,
+                cx.listener(|this, _, _, cx| {
+                    this.config.startup_delay_secs =
+                        this.config.startup_delay_secs.saturating_sub(1);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.config.startup_delay_secs =
+                        (this.config.startup_delay_secs + 1).min(60);
+                    cx.notify();
+                }),
+            ))
+            // Retry interval stepper
+            .child(setting_stepper_row(
+                "step-retry",
+                "Jeda sambung ulang",
+                "Saat koneksi terputus.",
+                self.config.retry_interval_secs,
+                "detik",
+                muted,
+                border,
+                cx.listener(|this, _, _, cx| {
+                    this.config.retry_interval_secs =
+                        (this.config.retry_interval_secs.saturating_sub(1)).max(2);
+                    cx.notify();
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.config.retry_interval_secs =
+                        (this.config.retry_interval_secs + 1).min(60);
+                    cx.notify();
+                }),
+            )),
+
+                    )
+                )
+            // Banner Pintasan Darurat (menampilkan status pendaftaran hotkey sebenarnya + fallback)
+            .child({
+                let active_hk = self.status.emergency_hotkey.clone();
+                let (box_bg, box_border, title_fg, body_fg, pill_bg, pill_fg, badge_text, body_text) =
+                    if let Some(hk) = active_hk {
+                        (
+                            rgb(0xd5f8e8),
+                            rgb(INK),
+                            rgb(INK),
+                            rgb(0x334155),
+                            rgb(INK),
+                            rgb(0xffffff),
+                            hk.clone(),
+                            format!(
+                                "Tekan {hk} jika antrean menutupi layar utama. Bisa juga gunakan Alt+F4 saat jendela antrean aktif."
+                            ),
+                        )
+                    } else {
+                        (
+                            rgb(0xfffbeb),
+                            rgb(0xf59e0b),
+                            rgb(0x92400e),
+                            rgb(0x78350f),
+                            rgb(0x843610),
+                            rgb(0xffffff),
+                            "Tidak Terdaftar".to_string(),
+                            "Peringatan: Pintasan tidak tersedia. Gunakan Alt+F4 atau menu tray untuk menutup tampilan. Mode selalu di atas dinonaktifkan saat pratinjau.".to_string(),
+                        )
+                    };
+                div()
+                    .w_full()
+                    .p_3()
+                    .rounded_md()
+                    .bg(box_bg)
+                    .border_1()
+                    .border_color(box_border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(title_fg)
+                                    .child("Pintasan darurat untuk membuka pengaturan"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(pill_bg)
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(pill_fg)
+                                    .child(badge_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(body_fg)
+                            .child(body_text),
+                    )
+            })
+    }
+
+    fn diagnostics_page(&self, cx: &mut Context<Self>) -> Div {
+        let border: Hsla = rgb(INK).into();
+        let muted: Hsla = rgb(0x43413d).into();
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .child(
+                settings_panel()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(div().text_lg().font_weight(gpui::FontWeight::BLACK).child("Log aplikasi"))
+                                    .child(div().text_size(px(13.)).text_color(muted).child(format!(
+                                        "File: {}",
+                                        app_info::host_log_path().display()
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-refresh-log")
+                                            .small()
+                                            .icon(Icon::new(Glyph::RefreshCw))
+                                            .label("Perbarui log")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_logs(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-open-log-dir")
+                                            .small()
+                                            .icon(Icon::new(Glyph::FolderOpen))
+                                            .label("Buka folder")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_logs_folder(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-clear-log")
+                                            .small()
+                                            .icon(Icon::new(Glyph::Delete))
+                                            .label("Bersihkan")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_logs(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(190.0))
+                            .rounded_md()
+                            .bg(rgb(0x020617))
+                            .border_1()
+                            .border_color(border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .size_full()
+                                    .p_2p5()
+                                    .overflow_y_scrollbar()
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .text_color(rgb(0xd5f8e8))
+                                    .child(self.log_preview.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Hapus aplikasi dan pengaturannya dari komputer ini."),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(
+                            Button::new("btn-uninstall")
+                                .small()
+                                .danger()
+                                .icon(Icon::new(Glyph::TriangleAlert))
+                                .label("Hapus aplikasi")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_uninstall = !this.confirm_uninstall;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_modal_focus {
+            self.pending_modal_focus = false;
+            if self.modal.is_some() {
+                window.focus(&self.modal_focus, cx);
+            }
+        }
+
+        let bg: Hsla = rgb(PAPER).into();
+        let card_bg: Hsla = rgb(0xffffff).into();
+        let border: Hsla = rgb(INK).into();
+        let fg = border;
+        let muted: Hsla = rgb(0x43413d).into();
+        let page = self.page;
+        let (badge_bg, badge_fg, badge_label) = self.status_badge_colors();
+
+        let content = match page {
+            Page::Queue => self.queue_page(cx),
+            Page::Screens => self.screens_page(cx),
+            Page::Automation => self.automation_page(cx),
+            Page::Diagnostics => self.diagnostics_page(cx),
+        };
+
+        div()
+            .id("settings-root")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(bg)
+            .text_color(fg)
+
+            .font_family("Arial")
+            .child(
+                div().flex_shrink_0().w_full().flex().items_center().justify_between().px_5().py_3()
+                    .bg(rgb(ORANGE)).border_b_2().border_color(border)
+                    .child(div().flex().items_center().gap_3()
+                        .child(tv_mark())
+                        .child(div().flex().flex_col()
+                            .child(div().text_size(px(22.)).font_weight(gpui::FontWeight::BLACK).child(app_info::APP_NAME))
+                            .child(div().text_size(px(13.)).font_medium().child(format!("TV antrean  /  v{}",app_info::APP_VERSION)))))
+                    .child(div().flex().items_center().gap_2()
+                            .child(
                                 Button::new("btn-check-update-top")
                                     .small()
-                                    .label("Cek Update")
+                                    .icon(Icon::new(Glyph::ArrowDown)).label("Cek pembaruan")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_check_update(window, cx);
                                     })),
@@ -836,7 +1514,7 @@ impl Render for SettingsView {
                             .child(
                                 Button::new("btn-reload-top")
                                     .small()
-                                    .label("Reload")
+                                    .icon(Icon::new(Glyph::RefreshCw)).label("Muat ulang TV")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.trigger_reload(window, cx);
                                     })),
@@ -844,17 +1522,36 @@ impl Render for SettingsView {
                             .child(
                                 Button::new("btn-refresh-top")
                                     .small()
-                                    .label("Refresh")
+                                    .icon(Icon::new(Glyph::Search)).label("Cek status")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_monitors_and_status(window, cx);
                                     })),
                             ),
-                    ),
-            )
-            // === SCROLLABLE BODY ===
+
+                    ))
+            .child(div().flex_shrink_0().w_full().flex().gap_3().px_5().pt_4().pb_1()
+                .children([
+                    (Page::Queue,"Antrean",Glyph::Globe),
+                    (Page::Screens,"Layar",Glyph::PanelBottom),
+                    (Page::Automation,"Otomatis",Glyph::Settings),
+                    (Page::Diagnostics,"Diagnostik",Glyph::FileText),
+                ].into_iter().map(|(tab,label,icon)| {
+                    let active = page == tab;
+                    div().id(label).flex_1().flex().items_center().justify_center().gap_2()
+                        .h(px(42.)).rounded_md().border_2().border_color(border).cursor_pointer()
+                        .bg(if active {rgb(ORANGE)} else {rgb(0xffffff)})
+                        .when(active, |el| el.shadow(hard_shadow()))
+                        .when(!active, |el| el.hover(|s| s.bg(rgb(0xffdfb8))))
+                        .text_size(px(15.)).font_weight(gpui::FontWeight::BLACK)
+                        .child(Icon::new(icon).size(px(17.))).child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_page(tab);
+                            cx.notify();
+                        }))
+                })))
             .child(
                 div()
-                    .id("settings-scroll")
+                    .id(("settings-scroll", page as usize))
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -870,9 +1567,9 @@ impl Render for SettingsView {
                         div()
                             .w_full()
                             .p_3()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
+                            .flex_shrink_0().rounded_md()
+                            .bg(if self.status.state == DisplayStateKind::Active && self.status.last_error.is_none() { rgb(0xd5f8e8) } else { rgb(0xffefb2) })
+                            .border_2()
                             .border_color(border)
                             .flex()
                             .items_center()
@@ -890,10 +1587,10 @@ impl Render for SettingsView {
                                             .flex_shrink_0()
                                             .px_2p5()
                                             .py_1()
-                                            .rounded_full()
+                                            .rounded_sm().border_1().border_color(border)
                                             .bg(badge_bg)
                                             .text_color(badge_fg)
-                                            .text_xs()
+                                            .text_size(px(13.))
                                             .font_semibold()
                                             .child(badge_label),
                                     )
@@ -906,7 +1603,7 @@ impl Render for SettingsView {
                                             .gap_0p5()
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(px(16.))
                                                     .font_medium()
                                                     .child(self.status.status_text.clone()),
                                             )
@@ -915,9 +1612,9 @@ impl Render for SettingsView {
                                                 |el, adapter| {
                                                     el.child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(px(13.))
                                                             .text_color(muted)
-                                                            .child(format!("GPU Adapter: {adapter}")),
+                                                            .child(format!("Grafis · {adapter}")),
                                                     )
                                                 },
                                             )
@@ -926,7 +1623,7 @@ impl Render for SettingsView {
                                                 |el, err| {
                                                     el.child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_sm()
                                                             .text_color(rgb(0xdc2626))
                                                             .child(err),
                                                     )
@@ -937,611 +1634,15 @@ impl Render for SettingsView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(px(13.))
                                     .text_color(muted)
                                     .child(format!("{} layar terdeteksi", self.monitors.len())),
                             ),
                     )
-                    // --- Section 1: URL Website Antrian ---
-                    .child(
-                        div()
-                            .w_full()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("1. URL Website Antrian (Local Network)"),
-                            )
-                            .child(Input::new(&self.url_input).cleanable(true))
-                            .child(
-                                div()
-                                    .pt_1()
-                                    .text_xs()
-                                    .font_medium()
-                                    .child("URL Cek Data Antrian / API SIMRS (Opsional)"),
-                            )
-                            .child(Input::new(&self.health_url_input).cleanable(true))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("Autoplay suara panggilan antrian otomatis aktif. Isi URL API opsional bila tampilan antrian mengambil nomor lewat refresh data terpisah agar gangguan server langsung terdeteksi."),
-                            ),
-                    )
-                    // --- Section 2: Layar Tujuan (Motherboard / VGA External) ---
-                    .child(
-                        div()
-                            .w_full()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child("2. Pemilihan Layar Tujuan (Motherboard & VGA External)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("Deteksi lintas iGPU Motherboard & VGA External via Windows DisplayConfig (EDID)."),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("btn-identify")
-                                                    .small()
-                                                    .label("Identifikasi Layar")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.trigger_identify(window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("btn-rescan-mon")
-                                                    .small()
-                                                    .label("Scan Ulang")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.refresh_monitors_and_status(window, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            // Mode Selection Buttons
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("mode-auto-sec")
-                                            .small()
-                                            .when(is_auto_mode, |b| b.primary())
-                                            .label("Otomatis Second Screen (Disarankan)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.config.monitor_mode =
-                                                    MonitorSelectionMode::AutoSecondary;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("mode-specific")
-                                            .small()
-                                            .when(!is_auto_mode, |b| b.primary())
-                                            .label("Pilih Monitor Spesifik")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.config.monitor_mode =
-                                                    MonitorSelectionMode::Specific;
-                                                if this.config.preferred_monitor_id.is_none() {
-                                                    if let Some(m) = this
-                                                        .monitors
-                                                        .iter()
-                                                        .find(|m| !m.is_primary)
-                                                        .or_else(|| this.monitors.first())
-                                                    {
-                                                        this.config.preferred_monitor_id =
-                                                            Some(m.device_id.clone());
-                                                        this.config.preferred_monitor_label =
-                                                            Some(m.display_label());
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            // Monitor List Cards
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .children(self.monitors.iter().map(|m| {
-                                        let selected = !is_auto_mode
-                                            && self.config.preferred_monitor_id.as_deref()
-                                                == Some(m.device_id.as_str());
-                                        let is_auto_target = is_auto_mode && !m.is_primary;
-                                        let dev_id = m.device_id.clone();
-                                        let dev_label = m.display_label();
-                                        let role_text = if m.is_primary {
-                                            "LAYAR UTAMA"
-                                        } else {
-                                            "SECOND SCREEN"
-                                        };
-                                        let role_bg = if m.is_primary {
-                                            rgb(0xdbeafe)
-                                        } else {
-                                            rgb(0xd1fae5)
-                                        };
-                                        let role_fg = if m.is_primary {
-                                            rgb(0x1e40af)
-                                        } else {
-                                            rgb(0x065f46)
-                                        };
-                                        let border_col = if selected || is_auto_target {
-                                            rgb(0x0284c7).into()
-                                        } else {
-                                            border
-                                        };
-
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "mon-card-{}",
-                                                m.index
-                                            )))
-                                            .w_full()
-                                            .p_3()
-                                            .rounded_md()
-                                            .bg(bg)
-                                            .border_1()
-                                            .border_color(border_col)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.config.monitor_mode =
-                                                    MonitorSelectionMode::Specific;
-                                                this.config.preferred_monitor_id =
-                                                    Some(dev_id.clone());
-                                                this.config.preferred_monitor_label =
-                                                    Some(dev_label.clone());
-                                                cx.notify();
-                                            }))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .text_sm()
-                                                                    .font_semibold()
-                                                                    .child(format!(
-                                                                        "Layar {} — {}",
-                                                                        m.index, m.friendly_name
-                                                                    )),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .px_2()
-                                                                    .py_0p5()
-                                                                    .rounded_full()
-                                                                    .bg(role_bg)
-                                                                    .text_color(role_fg)
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .child(role_text),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .child(format!(
-                                                                "{}x{} @ {} DPI • {} • {} ({})",
-                                                                m.rect.width(),
-                                                                m.rect.height(),
-                                                                m.dpi,
-                                                                m.connector,
-                                                                m.adapter_name,
-                                                                m.gpu_hint
-                                                            )),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(if selected || is_auto_target {
-                                                        rgb(0x0284c7).into()
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .child(if selected {
-                                                        "Dipilih"
-                                                    } else if is_auto_target {
-                                                        "Target Auto"
-                                                    } else {
-                                                        "Klik untuk pilih"
-                                                    }),
-                                            )
-                                    })),
-                            )
-                            // Preview di Layar Utama row
-                            .child(
-                                div()
-                                    .w_full()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .child("Preview di Layar Utama (Khusus Testing)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child("Menyimpan pengaturan saat ini lalu menampilkan preview di layar utama (khusus testing). Jika second screen dicabut, antrian tidak akan lompat otomatis."),
-                                            ),
-                                    )
-                                    .child(
-                                        div().flex_shrink_0().child(
-                                            Button::new("btn-preview-primary")
-                                                .small()
-                                                .when(preview_on, |b| b.warning())
-                                                .label(if preview_on {
-                                                    "Matikan Preview"
-                                                } else {
-                                                    "Simpan & Preview"
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_preview_primary(window, cx);
-                                                })),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    // --- Section 3: Perilaku Windows & Auto-Start ---
-                    .child(
-                        div()
-                            .w_full()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("3. Auto-Start Windows & Perilaku Display"),
-                            )
-                            // Toggle Auto-Start
-                            .child(setting_toggle_row(
-                                "sw-autostart",
-                                "Auto-Start saat Boot Windows (Bebas UAC)",
-                                "Menjalankan Sigita Display otomatis di System Tray setelah login Windows (HKCU Run).",
-                                self.config.auto_start,
-                                muted,
-                                cx.listener(|this, checked: &bool, _, cx| {
-                                    this.config.auto_start = *checked;
-                                    cx.notify();
-                                }),
-                            ))
-                            // Startup Delay stepper
-                            .child(setting_stepper_row(
-                                "step-delay",
-                                "Jeda Startup saat Boot (detik)",
-                                "Menunggu driver VGA external & koneksi LAN siap sebelum membuka layar antrian.",
-                                self.config.startup_delay_secs,
-                                "detik",
-                                muted,
-                                border,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.startup_delay_secs =
-                                        this.config.startup_delay_secs.saturating_sub(1);
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.startup_delay_secs =
-                                        (this.config.startup_delay_secs + 1).min(60);
-                                    cx.notify();
-                                }),
-                            ))
-                            // Toggle Prevent Sleep
-                            .child(setting_toggle_row(
-                                "sw-sleep",
-                                "Cegah Layar Tidur & Screensaver",
-                                "Menjaga TV/monitor ruang tunggu tetap menyala selama antrian ditampilkan.",
-                                self.config.prevent_sleep,
-                                muted,
-                                cx.listener(|this, checked: &bool, _, cx| {
-                                    this.config.prevent_sleep = *checked;
-                                    cx.notify();
-                                }),
-                            ))
-                            // Toggle Always on Top
-                            .child(setting_toggle_row(
-                                "sw-ontop",
-                                "Always on Top (Selalu di Atas)",
-                                match self.status.emergency_hotkey.as_deref() {
-                                    Some(hk) => format!(
-                                        "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Tekan {hk} atau Alt+F4 kapan saja jika salah layar)."
-                                    ),
-                                    None => "Kunci jendela antrian agar tidak tertutup aplikasi lain di second screen. (Dinonaktifkan otomatis saat Preview Layar Utama karena pintasan global tidak tersedia).".to_string(),
-                                },
-                                self.config.always_on_top,
-                                muted,
-                                cx.listener(|this, checked: &bool, _, cx| {
-                                    this.config.always_on_top = *checked;
-                                    cx.notify();
-                                }),
-                            ))
-                            // Banner Pintasan Darurat (menampilkan status pendaftaran hotkey sebenarnya + fallback)
-                            .child({
-                                let active_hk = self.status.emergency_hotkey.clone();
-                                let (box_bg, box_border, title_fg, body_fg, pill_bg, pill_fg, badge_text, body_text) =
-                                    if let Some(hk) = active_hk {
-                                        (
-                                            rgb(0xf0f9ff),
-                                            rgb(0x7dd3fc),
-                                            rgb(0x0369a1),
-                                            rgb(0x334155),
-                                            rgb(0x0284c7),
-                                            rgb(0xffffff),
-                                            hk.clone(),
-                                            format!(
-                                                "Jika tampilan antrian salah layar atau menutupi layar utama saat Always on Top aktif, tekan {hk} (atau Alt+F4 di layar display) untuk langsung menyembunyikan display & membuka Pengaturan."
-                                            ),
-                                        )
-                                    } else {
-                                        (
-                                            rgb(0xfffbeb),
-                                            rgb(0xf59e0b),
-                                            rgb(0x92400e),
-                                            rgb(0x78350f),
-                                            rgb(0xd97706),
-                                            rgb(0xffffff),
-                                            "Tidak Terdaftar".to_string(),
-                                            "Peringatan: Pintasan darurat global tidak dapat didaftarkan di sesi Windows ini (mungkin bentrok/dibatasi). Always on Top dinonaktifkan otomatis selama Preview Layar Utama; gunakan Alt+F4, Alt+Tab, atau System Tray untuk menutup display.".to_string(),
-                                        )
-                                    };
-                                div()
-                                    .w_full()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(box_bg)
-                                    .border_1()
-                                    .border_color(box_border)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(title_fg)
-                                                    .child("Pintasan Darurat — Sembunyikan Layar & Buka Pengaturan"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(pill_bg)
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(pill_fg)
-                                                    .child(badge_text),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(body_fg)
-                                            .child(body_text),
-                                    )
-                            })
-                            // Toggle Display Enabled
-                            .child(setting_toggle_row(
-                                "sw-enabled",
-                                "Aktifkan Layar Antrian",
-                                "Tampilkan website antrian secara otomatis saat second screen terdeteksi.",
-                                self.config.display_enabled,
-                                muted,
-                                cx.listener(|this, checked: &bool, _, cx| {
-                                    this.config.display_enabled = *checked;
-                                    cx.notify();
-                                }),
-                            ))
-                            // Retry interval stepper
-                            .child(setting_stepper_row(
-                                "step-retry",
-                                "Interval Auto-Reconnect (detik)",
-                                "Waktu tunggu sebelum mencoba menyambung ulang jika server antrian offline.",
-                                self.config.retry_interval_secs,
-                                "detik",
-                                muted,
-                                border,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.retry_interval_secs =
-                                        (this.config.retry_interval_secs.saturating_sub(1)).max(2);
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.retry_interval_secs =
-                                        (this.config.retry_interval_secs + 1).min(60);
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    // --- Section 4: Log & Diagnostik (Debugging) ---
-                    .child(
-                        div()
-                            .w_full()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(border)
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child("4. Log & Diagnostik (Debugging)"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    .child(format!(
-                                                        "File: {}",
-                                                        app_info::host_log_path().display()
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("btn-refresh-log")
-                                                    .small()
-                                                    .label("Refresh Log")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.refresh_logs(window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("btn-open-log-dir")
-                                                    .small()
-                                                    .label("Buka Folder")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_logs_folder(window, cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("btn-clear-log")
-                                                    .small()
-                                                    .label("Bersihkan")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.clear_logs(window, cx);
-                                                    })),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(190.0))
-                                    .rounded_md()
-                                    .bg(rgb(0x020617))
-                                    .border_1()
-                                    .border_color(border)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .p_2p5()
-                                            .overflow_y_scrollbar()
-                                            .font_family("Consolas")
-                                            .text_xs()
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(self.log_preview.clone()),
-                                    ),
-                            ),
-                    )
+                    .child(content)
+            )
                     // --- Inline Uninstall Confirmation Bar ---
-                    .when(self.confirm_uninstall, |el| {
+                    .when(page == Page::Diagnostics && self.confirm_uninstall, |el| {
                         el.child(
                             div()
                                 .w_full()
@@ -1570,7 +1671,7 @@ impl Render for SettingsView {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
                                                 .text_color(rgb(0xb91c1c))
                                                 .child("Auto-start, konfigurasi, cache WebView2, dan file .exe akan dihapus permanen."),
                                         ),
@@ -1601,8 +1702,7 @@ impl Render for SettingsView {
                                         ),
                                 ),
                         )
-                    }),
-            )
+                    })
             // === BOTTOM ACTION BAR ===
             .child(
                 div()
@@ -1610,25 +1710,14 @@ impl Render for SettingsView {
                     .flex_shrink_0()
                     .px_5()
                     .py_3()
-                    .border_t_1()
+                    .border_t_2()
                     .border_color(border)
-                    .bg(bg)
+                    .bg(card_bg)
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(
-                        div().flex_shrink_0().child(
-                            Button::new("btn-uninstall")
-                                .small()
-                                .danger()
-                                .label("Uninstall Aplikasi")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_uninstall = !this.confirm_uninstall;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
+ .child(div().text_size(px(13.)).text_color(muted).child("Perubahan di semua tab disimpan bersama."))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1637,7 +1726,7 @@ impl Render for SettingsView {
                             .gap_2()
                             .child(
                                 Button::new("btn-close-tray")
-                                    .label("Tutup ke Tray")
+                                    .icon(Icon::new(Glyph::Minimize)).label("Tutup ke tray")
                                     .on_click(|_, _, cx| {
                                         cx.quit();
                                     }),
@@ -1645,7 +1734,7 @@ impl Render for SettingsView {
                             .child(
                                 Button::new("btn-save-apply")
                                     .primary()
-                                    .label("Simpan & Terapkan")
+                                    .icon(Icon::new(Glyph::Check)).label("Simpan & terapkan")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_and_apply(window, cx);
                                     })),
@@ -1658,7 +1747,7 @@ impl Render for SettingsView {
                     ModalTone::Success => (rgb(0x10b981), rgb(0xd1fae5), rgb(0x065f46), "✓"),
                     ModalTone::Warning => (rgb(0xf59e0b), rgb(0xfef3c7), rgb(0x92400e), "!"),
                     ModalTone::Error => (rgb(0xef4444), rgb(0xfee2e2), rgb(0x991b1b), "×"),
-                    ModalTone::Info => (rgb(0x0284c7), rgb(0xe0f2fe), rgb(0x075985), "i"),
+                    ModalTone::Info => (rgb(INK), rgb(0xe0f2fe), rgb(0x075985), "i"),
                 };
                 el.child(
                     deferred(
@@ -1697,7 +1786,7 @@ impl Render for SettingsView {
                                                     .rounded_full()
                                                     .bg(badge_bg)
                                                     .text_color(badge_fg)
-                                                    .text_xs()
+                                                    .text_size(px(13.))
                                                     .font_bold()
                                                     .flex()
                                                     .items_center()
@@ -1713,14 +1802,14 @@ impl Render for SettingsView {
                                                     .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(px(13.))
                                                             .font_semibold()
                                                             .text_color(fg)
                                                             .child(toast.title),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_sm()
                                                             .text_color(muted)
                                                             .child(toast.message),
                                                     ),
@@ -1734,7 +1823,7 @@ impl Render for SettingsView {
                                                     .rounded_md()
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(card_bg))
-                                                    .text_xs()
+                                                    .text_size(px(13.))
                                                     .font_semibold()
                                                     .text_color(muted)
                                                     .flex()
@@ -1758,7 +1847,7 @@ impl Render for SettingsView {
                     ModalTone::Success => (rgb(0x10b981), rgb(0xd1fae5), rgb(0x065f46), "SUKSES"),
                     ModalTone::Warning => (rgb(0xf59e0b), rgb(0xfef3c7), rgb(0x92400e), "PERINGATAN"),
                     ModalTone::Error => (rgb(0xef4444), rgb(0xfee2e2), rgb(0x991b1b), "GAGAL"),
-                    ModalTone::Info => (rgb(0x0284c7), rgb(0xe0f2fe), rgb(0x075985), "INFO"),
+                    ModalTone::Info => (rgb(INK), rgb(0xe0f2fe), rgb(0x075985), "INFO"),
                 };
                 let confirm_preview = modal.confirm_preview;
                 el.child(
@@ -1833,7 +1922,7 @@ impl Render for SettingsView {
                                                             .rounded_full()
                                                             .bg(badge_bg)
                                                             .text_color(badge_fg)
-                                                            .text_xs()
+                                                            .text_size(px(13.))
                                                             .font_semibold()
                                                             .child(badge_text),
                                                     )
@@ -1878,7 +1967,7 @@ impl Render for SettingsView {
                                                         .child(
                                                             Button::new("btn-modal-confirm-preview")
                                                                 .primary()
-                                                                .label("Tampilkan Preview")
+                                                                .icon(Icon::new(Glyph::Eye)).label("Tampilkan Preview")
                                                                 .on_click(cx.listener(
                                                                     |this, _, window, cx| {
                                                                         this.confirm_launch_preview(
@@ -1932,8 +2021,8 @@ fn setting_toggle_row(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_xs().font_semibold().child(title))
-                .child(div().text_xs().text_color(muted).child(desc.into())),
+                .child(div().text_size(px(16.)).font_semibold().child(title))
+                .child(div().text_sm().text_color(muted).child(desc.into())),
         )
         .child(
             div()
@@ -1967,8 +2056,8 @@ fn setting_stepper_row(
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .child(div().text_xs().font_semibold().child(title))
-                .child(div().text_xs().text_color(muted).child(desc)),
+                .child(div().text_size(px(16.)).font_semibold().child(title))
+                .child(div().text_sm().text_color(muted).child(desc)),
         )
         .child(
             div()
@@ -1990,7 +2079,7 @@ fn setting_stepper_row(
                         .rounded_md()
                         .border_1()
                         .border_color(border)
-                        .text_xs()
+                        .text_size(px(13.))
                         .font_semibold()
                         .text_center()
                         .child(format!("{value} {unit}")),

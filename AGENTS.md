@@ -48,3 +48,11 @@ description: Guardrails arsitektur, kompatibilitas Windows 7/10/11, dan invarian
 ## 7. Review Independen via Subagent (Wajib)
 - Setiap kali ada update, bugfix, atau perubahan fitur, **wajib** spawn subagent reviewer independen (read-only / tanpa mengubah source code utama) untuk mengaudit diff, edge case Win32/WebView2/Win7, dan kepatuhan terhadap seluruh guardrail di `AGENTS.md` sebelum perubahan dianggap tuntas atau dirilis.
 
+## 8. Antarmuka dan dokumentasi visual
+- Untuk pengaturan, ikon, tipografi, notifikasi, dan screenshot README, ikuti [panduan UI Sigita](skills/sigita-ui/SKILL.md). Periksa dampaknya di Modern dan Legacy tanpa mengurangi fitur masing-masing.
+- Pertahankan gaya neobrutalisme oranye, judul dan tab Arial Black, isi Arial, serta label bahasa Indonesia untuk petugas. Pertahankan empat tab **Antrean**, **Layar**, **Otomatis**, dan **Diagnostik**. Berpindah tab harus mempertahankan masukan yang belum disimpan.
+- Perbarui gambar terdampak di `docs/screenshots/` dari jendela aplikasi dengan data uji dan periksa tautan relatif di `README.md`. Jangan sertakan data pasien atau desktop pribadi.
+- Untuk verifikasi, baca [panduan build](.agents/skills/sigita-build-release/SKILL.md). Isolasi APPDATA tidak mengisolasi HKCU, hotkey, mutex, atau named pipe. Jangan kirim perintah ke host petugas, menghentikan proses berdasarkan nama, atau menghapus registry pengguna. Batasi cleanup pada proses dan data yang terbukti milik sesi uji.
+- Lakukan bump versi, push, tag, dan publikasi hanya sesuai permintaan pengguna.
+- Abaikan langkah cleanup lama yang menutup semua proses Sigita atau menghapus nilai Run tanpa memeriksa kepemilikan. [Patch panduan build](skills/sigita-build-release.patch) belum diterapkan ke direktori `.agents`.
+
