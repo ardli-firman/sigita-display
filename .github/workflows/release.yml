@@ -17,6 +17,9 @@ permissions:
 jobs:
   build-and-release:
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,37 +60,42 @@ jobs:
       - name: Install Rust stable + Rust 1.77.2 (Windows 7 SP1 target)
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal
+          $toolchains = @(rustup toolchain list)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($toolchains -match '^stable-x86_64-pc-windows-msvc\b')) {
+            rustup toolchain install stable --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           rustup default stable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup toolchain install 1.77.2 --profile minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($toolchains -match '^1\.77\.2-x86_64-pc-windows-msvc\b')) {
+            rustup toolchain install 1.77.2 --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           rustc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.77.2 --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Cache Cargo registry & git
-        uses: actions/cache@v4
+      - name: Cache Rust dependencies & compiled targets
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          workspaces: |
+            . -> target
+            legacy -> target
+            launcher -> target
+          shared-key: "sigita-release-win-1.77.2"
+          cache-on-failure: true
 
-      - name: Run unit tests (Modern & Legacy)
+      - name: Run unit tests (Modern & Legacy, release profile)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test
+          cargo test --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location legacy
-          cargo +1.77.2 test
+          cargo +1.77.2 test --release
           $rc = $LASTEXITCODE
           Pop-Location
           if ($rc -ne 0) { exit $rc }
@@ -117,7 +125,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           Push-Location launcher
-          cargo +1.77.2 test
+          cargo +1.77.2 test --release
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           cargo +1.77.2 build --release
           $rc = $LASTEXITCODE
