@@ -1,6 +1,6 @@
 [package]
 name = "sigita-display-legacy"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 description = "Sigita Display Legacy Edition — Support Windows 7 SP1, Windows 10 (semua versi), dan Windows 11"
 

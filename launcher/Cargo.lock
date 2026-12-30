@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "sigita-display-universal"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "miniz_oxide",
  "windows-sys",
