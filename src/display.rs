@@ -43,6 +43,59 @@ use crate::monitor::MonitorInfo;
 
 const DISPLAY_WND_CLASS: &str = "SigitaDisplayWebViewWindow";
 
+/// Workaround kompatibilitas untuk halaman antrean SIMRS yang memakai pola:
+/// `el.scrollTop = el.scrollTop + step; if (el.scrollTop + el.clientHeight >= el.scrollHeight) el.scrollTop = 0;`
+/// Pada zoom WebView2 != 100% atau Windows DPI pecahan (125%/150%), `scrollTop` bernilai pecahan
+/// sehingga mentok ~0.3-2px di bawah `scrollHeight - clientHeight` dan scroll macet di bawah selamanya.
+const SUBPIXEL_AUTOSCROLL_COMPAT_JS: &str = r#"(function(){
+  if (window.__sigitaScrollFixInstalled) return;
+  window.__sigitaScrollFixInstalled = true;
+  try {
+    var desc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    if (!desc || !desc.get || !desc.set || !desc.configurable) return;
+    var origGet = desc.get;
+    var origSet = desc.set;
+    var stuckMap = new WeakMap();
+    Object.defineProperty(Element.prototype, 'scrollTop', {
+      configurable: true,
+      enumerable: desc.enumerable,
+      get: function() { return origGet.call(this); },
+      set: function(v) {
+        var prev = origGet.call(this);
+        var target = Number(v);
+        origSet.call(this, v);
+        if (!isFinite(target) || target <= prev + 0.01) {
+          stuckMap.delete(this);
+          return;
+        }
+        var after = origGet.call(this);
+        if (after > prev + 0.05) {
+          stuckMap.delete(this);
+          return;
+        }
+        var ch = this.clientHeight || 0;
+        var sh = this.scrollHeight || 0;
+        var scrollable = sh > ch + 2;
+        var incrementalDown = target < sh;
+        var nearSubpixelBottom = (after + ch) >= (sh - 3) && (after + ch) < sh;
+        if (scrollable && incrementalDown && nearSubpixelBottom) {
+          var now = Date.now();
+          var st = stuckMap.get(this);
+          var n = (st && (now - st.ts) <= 5000) ? (st.n + 1) : 1;
+          if (n >= 2) {
+            stuckMap.delete(this);
+            origSet.call(this, 0);
+          } else {
+            stuckMap.set(this, { n: n, ts: now });
+          }
+        } else {
+          stuckMap.delete(this);
+        }
+      }
+    });
+  } catch (e) {}
+})();"#;
+
 /// Custom message sent from display callbacks back to the Host window.
 pub const WM_DISPLAY_NAV_RESULT: u32 = 0x8000 + 21;
 pub const WM_DISPLAY_PROCESS_FAILED: u32 = 0x8000 + 22;
@@ -559,6 +612,15 @@ impl DisplayWindow {
                 let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
                 let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
             }
+        }
+
+        // Pasang kompatibilitas auto-scroll subpixel agar halaman antrean SIMRS yang memakai
+        // `(scrollTop + clientHeight) >= scrollHeight` tidak macet di bawah saat zoom/DPI pecahan.
+        let scroll_fix_w = to_wide_null(SUBPIXEL_AUTOSCROLL_COMPAT_JS);
+        if let Err(e) = unsafe {
+            webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(scroll_fix_w.as_ptr()), None)
+        } {
+            tracing::warn!("Gagal memasang skrip kompatibilitas auto-scroll WebView2: {e}");
         }
 
         // Pasang event NavigationStarting agar setiap NavigationId langsung terikat ke
