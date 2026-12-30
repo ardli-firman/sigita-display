@@ -6,6 +6,15 @@ use url::Url;
 
 use crate::app_info;
 
+pub const DEFAULT_DISPLAY_ZOOM_PERCENT: u32 = 100;
+pub const MIN_DISPLAY_ZOOM_PERCENT: u32 = 50;
+pub const MAX_DISPLAY_ZOOM_PERCENT: u32 = 200;
+pub const DISPLAY_ZOOM_STEP_PERCENT: u32 = 5;
+
+pub fn clamp_display_zoom_percent(value: u32) -> u32 {
+    value.clamp(MIN_DISPLAY_ZOOM_PERCENT, MAX_DISPLAY_ZOOM_PERCENT)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorSelectionMode {
@@ -36,6 +45,8 @@ pub struct AppConfig {
     pub prevent_sleep: bool,
     pub retry_interval_secs: u32,
     pub display_enabled: bool,
+    /// Skala tampilan TV dalam persen (50% - 200%, default 100%) untuk web antrean yang non-responsif atau terlalu besar.
+    pub display_zoom_percent: u32,
     /// Opsional: endpoint data/API SIMRS yang ikut dipantau agar error AJAX 500/502/504 terdeteksi
     /// walau halaman utama masih mengembalikan 200 OK.
     pub health_check_url: Option<String>,
@@ -62,6 +73,7 @@ impl Default for AppConfig {
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
+            display_zoom_percent: DEFAULT_DISPLAY_ZOOM_PERCENT,
             health_check_url: None,
             allow_insecure_https_health_check: false,
             browser_path: None,
@@ -73,20 +85,24 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load() -> Self {
         let path = app_info::config_path();
-        match fs::read_to_string(&path) {
+        let mut cfg = match fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_else(|e| {
                 tracing::warn!("Gagal parse config ({e}), menggunakan default.");
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        cfg.display_zoom_percent = clamp_display_zoom_percent(cfg.display_zoom_percent);
+        cfg
     }
 
     pub fn save(&self) -> Result<()> {
         app_info::ensure_app_dirs()?;
         let path = app_info::config_path();
         let tmp = path.with_extension("json.tmp");
-        let content = serde_json::to_string_pretty(self)?;
+        let mut normalized = self.clone();
+        normalized.display_zoom_percent = clamp_display_zoom_percent(normalized.display_zoom_percent);
+        let content = serde_json::to_string_pretty(&normalized)?;
         fs::write(&tmp, content).with_context(|| format!("Gagal menulis {}", tmp.display()))?;
         fs::rename(&tmp, &path).or_else(|_| {
             let _ = fs::remove_file(&path);
@@ -241,6 +257,7 @@ mod tests {
         let reparsed: AppConfig = serde_json::from_str(&reserialized).unwrap();
         assert_eq!(reparsed.browser_path, parsed.browser_path);
         assert_eq!(reparsed.extra.get("future_flag"), Some(&serde_json::Value::Bool(true)));
+        assert_eq!(reparsed.display_zoom_percent, DEFAULT_DISPLAY_ZOOM_PERCENT);
     }
 
     #[test]
@@ -257,5 +274,9 @@ mod tests {
             normalize_optional_url("192.168.1.10/api/antrian").unwrap().as_deref(),
             Some("http://192.168.1.10/api/antrian")
         );
+        assert_eq!(cfg.display_zoom_percent, DEFAULT_DISPLAY_ZOOM_PERCENT);
+        assert_eq!(clamp_display_zoom_percent(10), MIN_DISPLAY_ZOOM_PERCENT);
+        assert_eq!(clamp_display_zoom_percent(85), 85);
+        assert_eq!(clamp_display_zoom_percent(500), MAX_DISPLAY_ZOOM_PERCENT);
     }
 }

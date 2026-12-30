@@ -306,6 +306,20 @@ fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
     parts.join(" ")
 }
 
+fn chromium_scale_factor_arg(zoom_percent: u32, monitor_dpi: u32) -> Option<String> {
+    let clamped = config::clamp_display_zoom_percent(zoom_percent);
+    if clamped == config::DEFAULT_DISPLAY_ZOOM_PERCENT {
+        return None;
+    }
+    let dpi_ratio = if monitor_dpi == 0 {
+        1.0
+    } else {
+        (monitor_dpi as f64) / 96.0
+    };
+    let factor = (dpi_ratio * (clamped as f64) / 100.0).clamp(0.25, 4.0);
+    Some(format!("--force-device-scale-factor={factor:.2}"))
+}
+
 pub struct BrowserDisplay {
     job: Option<ProcessJob>,
     process_handle: HANDLE,
@@ -316,6 +330,7 @@ pub struct BrowserDisplay {
     active_browser: Option<PathBuf>,
     last_monitor: Option<MonitorInfo>,
     always_on_top: bool,
+    active_zoom_percent: u32,
 }
 
 impl BrowserDisplay {
@@ -330,6 +345,7 @@ impl BrowserDisplay {
             active_browser: None,
             last_monitor: None,
             always_on_top: false,
+            active_zoom_percent: config::DEFAULT_DISPLAY_ZOOM_PERCENT,
         }
     }
 
@@ -389,20 +405,26 @@ impl BrowserDisplay {
         &self.active_url
     }
 
+    pub fn current_zoom_percent(&self) -> u32 {
+        self.active_zoom_percent
+    }
+
     pub fn launch(
         &mut self,
         browser_exe: &Path,
         url: &str,
         monitor: &MonitorInfo,
         always_on_top: bool,
+        zoom_percent: u32,
     ) -> Result<(), String> {
         self.stop();
         let _ = config::ensure_app_dirs();
         let profile_dir = config::browser_profile_dir();
 
         let job = ProcessJob::create()?;
+        let clamped_zoom = config::clamp_display_zoom_percent(zoom_percent);
 
-        let args = vec![
+        let mut args = vec![
             "--kiosk".to_string(),
             format!("--app={url}"),
             format!("--user-data-dir={}", profile_dir.to_string_lossy()),
@@ -421,6 +443,9 @@ impl BrowserDisplay {
             "--disable-renderer-backgrounding".to_string(),
             "--disable-features=TranslateUI".to_string(),
         ];
+        if let Some(scale_arg) = chromium_scale_factor_arg(clamped_zoom, monitor.dpi) {
+            args.push(scale_arg);
+        }
 
         let (proc_handle, proc_pid) = spawn_process_in_job(browser_exe, &args, &job)?;
 
@@ -433,6 +458,7 @@ impl BrowserDisplay {
         self.active_browser = Some(browser_exe.to_path_buf());
         self.last_monitor = Some(monitor.clone());
         self.always_on_top = always_on_top;
+        self.active_zoom_percent = clamped_zoom;
         Ok(())
     }
 
@@ -692,5 +718,34 @@ mod tests {
         bd.stop();
         assert!(!bd.window_ever_seen);
         assert!(!bd.window_closed_by_user());
+    }
+
+    #[test]
+    fn chromium_scale_factor_arg_handles_default_dpi_and_bounds() {
+        assert_eq!(chromium_scale_factor_arg(100, 96), None);
+        assert_eq!(
+            chromium_scale_factor_arg(80, 96).as_deref(),
+            Some("--force-device-scale-factor=0.80")
+        );
+        assert_eq!(
+            chromium_scale_factor_arg(80, 144).as_deref(),
+            Some("--force-device-scale-factor=1.20")
+        );
+        assert_eq!(
+            chromium_scale_factor_arg(10, 96).as_deref(),
+            Some("--force-device-scale-factor=0.50")
+        );
+        assert_eq!(
+            chromium_scale_factor_arg(999, 96).as_deref(),
+            Some("--force-device-scale-factor=2.00")
+        );
+        assert_eq!(
+            chromium_scale_factor_arg(80, 0).as_deref(),
+            Some("--force-device-scale-factor=0.80")
+        );
+        assert_eq!(
+            chromium_scale_factor_arg(200, 288).as_deref(),
+            Some("--force-device-scale-factor=4.00")
+        );
     }
 }

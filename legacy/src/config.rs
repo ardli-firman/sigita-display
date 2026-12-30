@@ -6,6 +6,14 @@ use std::path::PathBuf;
 pub const APP_ID: &str = "sigita-display";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub const DEFAULT_DISPLAY_ZOOM_PERCENT: u32 = 100;
+pub const MIN_DISPLAY_ZOOM_PERCENT: u32 = 50;
+pub const MAX_DISPLAY_ZOOM_PERCENT: u32 = 200;
+
+pub fn clamp_display_zoom_percent(value: u32) -> u32 {
+    value.clamp(MIN_DISPLAY_ZOOM_PERCENT, MAX_DISPLAY_ZOOM_PERCENT)
+}
+
 pub const REG_RUN_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const REG_RUN_VALUE: &str = "SigitaDisplay";
 pub const REG_UNINSTALL_PATH: &str =
@@ -90,6 +98,8 @@ pub struct AppConfig {
     pub prevent_sleep: bool,
     pub retry_interval_secs: u32,
     pub display_enabled: bool,
+    /// Skala tampilan TV dalam persen (50% - 200%, default 100%) untuk web antrean yang non-responsif atau terlalu besar.
+    pub display_zoom_percent: u32,
     /// Opsional: endpoint data/API SIMRS untuk mendeteksi kegagalan AJAX/API walau halaman utama 200 OK.
     pub health_check_url: Option<String>,
     /// Default false (validasi sertifikat HTTPS ketat sesuai trust store Windows).
@@ -114,6 +124,7 @@ impl Default for AppConfig {
             prevent_sleep: true,
             retry_interval_secs: 5,
             display_enabled: true,
+            display_zoom_percent: DEFAULT_DISPLAY_ZOOM_PERCENT,
             health_check_url: None,
             allow_insecure_https_health_check: false,
             browser_path: None,
@@ -124,18 +135,23 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn load() -> Self {
-        match fs::read_to_string(config_path()) {
+        let mut cfg = match fs::read_to_string(config_path()) {
             Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
-        }
+        };
+        cfg.display_zoom_percent = clamp_display_zoom_percent(cfg.display_zoom_percent);
+        cfg
     }
 
     pub fn save(&self) -> Result<(), String> {
         ensure_app_dirs().map_err(|e| format!("Gagal membuat folder config: {e}"))?;
         let path = config_path();
         let tmp = path.with_extension("json.tmp");
-        let content =
-            serde_json::to_string_pretty(self).map_err(|e| format!("Gagal serialisasi: {e}"))?;
+        let mut normalized = self.clone();
+        normalized.display_zoom_percent =
+            clamp_display_zoom_percent(normalized.display_zoom_percent);
+        let content = serde_json::to_string_pretty(&normalized)
+            .map_err(|e| format!("Gagal serialisasi: {e}"))?;
         fs::write(&tmp, content).map_err(|e| format!("Gagal menulis config: {e}"))?;
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&path);
@@ -259,5 +275,9 @@ mod tests {
         assert!(cfg.auto_start);
         assert!(cfg.prevent_sleep);
         assert!(cfg.display_enabled);
+        assert_eq!(cfg.display_zoom_percent, DEFAULT_DISPLAY_ZOOM_PERCENT);
+        assert_eq!(clamp_display_zoom_percent(10), MIN_DISPLAY_ZOOM_PERCENT);
+        assert_eq!(clamp_display_zoom_percent(85), 85);
+        assert_eq!(clamp_display_zoom_percent(500), MAX_DISPLAY_ZOOM_PERCENT);
     }
 }

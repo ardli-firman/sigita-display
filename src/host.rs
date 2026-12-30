@@ -268,6 +268,7 @@ impl HostState {
             self.preview_on_primary,
             self.emergency_hotkey.is_some(),
         );
+        self.display.set_zoom_percent(self.config.display_zoom_percent);
         self.display.show_on_monitor(&monitor, eff_topmost);
         apply_prevent_sleep(self.config.prevent_sleep);
 
@@ -733,6 +734,8 @@ impl HostState {
                 self.is_reconnecting = false;
                 self.webview_recovery_attempts = 0;
                 self.cancel_reconnect_timer();
+                // Terapkan ulang zoom WebView2 setelah navigasi selesai (mencegah reset per-origin / pasca halaman reconnecting)
+                self.display.set_zoom_percent(self.config.display_zoom_percent);
                 let mon_label = target_mon.short_label();
                 let adapter = format!("{} ({})", target_mon.adapter_name, target_mon.connector);
                 let (kind, text) = if self.preview_on_primary {
@@ -871,17 +874,20 @@ impl HostState {
     fn reload_config_and_apply(&mut self) {
         self.config = AppConfig::load();
         tracing::info!(
-            "ApplyConfig: url='{}', mode={:?}, display_enabled={}, always_on_top={}, prevent_sleep={}",
+            "ApplyConfig: url='{}', mode={:?}, display_enabled={}, always_on_top={}, prevent_sleep={}, zoom={}%",
             self.config.queue_url,
             self.config.monitor_mode,
             self.config.display_enabled,
             self.config.always_on_top,
-            self.config.prevent_sleep
+            self.config.prevent_sleep,
+            self.config.display_zoom_percent
         );
         if let Err(e) = autostart::set_autostart(self.config.auto_start) {
             tracing::warn!("Gagal sinkronisasi auto-start HKCU: {e:#}");
         }
-        self.sync_display_and_status(true);
+        // Gunakan force_navigate = false agar perubahan non-URL (mis. zoom / always_on_top)
+        // langsung diterapkan real-time tanpa reload halaman & tanpa menghapus tampilan TV saat SIMRS terganggu.
+        self.sync_display_and_status(false);
     }
 
     /// Pintasan darurat global (`Ctrl+Alt+Shift+S` atau fallback `Ctrl+Alt+Shift+H`):

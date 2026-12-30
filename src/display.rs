@@ -371,6 +371,7 @@ pub struct DisplayWindow {
     is_visible: bool,
     last_target_monitor: Option<MonitorInfo>,
     always_on_top: bool,
+    zoom_percent: u32,
     init_error: Option<String>,
 }
 
@@ -430,6 +431,7 @@ impl DisplayWindow {
             is_visible: false,
             last_target_monitor: None,
             always_on_top: false,
+            zoom_percent: crate::config::DEFAULT_DISPLAY_ZOOM_PERCENT,
             init_error: None,
         };
 
@@ -749,9 +751,28 @@ impl DisplayWindow {
         self.webview = Some(webview);
         self.init_error = None;
         self.sync_bounds();
+        self.apply_zoom_factor();
 
         tracing::info!("WebView2 berhasil diinisialisasi di {}", user_data_dir.display());
         Ok(())
+    }
+
+    pub fn set_zoom_percent(&mut self, zoom_percent: u32) {
+        let clamped = crate::config::clamp_display_zoom_percent(zoom_percent);
+        if self.zoom_percent != clamped {
+            tracing::info!("Mengubah skala tampilan TV WebView2: {}% -> {}%", self.zoom_percent, clamped);
+            self.zoom_percent = clamped;
+        }
+        self.apply_zoom_factor();
+    }
+
+    fn apply_zoom_factor(&self) {
+        if let Some(ref controller) = self.controller {
+            let factor = (self.zoom_percent as f64) / 100.0;
+            unsafe {
+                let _ = controller.SetZoomFactor(factor);
+            }
+        }
     }
 
     pub fn sync_bounds(&self) {
@@ -933,6 +954,11 @@ impl DisplayWindow {
         let Some(ref webview) = self.webview else {
             return;
         };
+        if let Some(ref controller) = self.controller {
+            unsafe {
+                let _ = controller.SetZoomFactor(1.0);
+            }
+        }
         self.nav_tracker.borrow_mut().begin_status_page();
         self.ajax_tracker.borrow_mut().clear();
         let safe_url = html_escape(url);

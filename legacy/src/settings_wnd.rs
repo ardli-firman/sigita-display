@@ -34,7 +34,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::autostart::{self, to_wide_null};
 use crate::config::{
-    normalize_and_validate_url, normalize_optional_url, AppConfig, MonitorSelectionMode,
+    clamp_display_zoom_percent, normalize_and_validate_url, normalize_optional_url, AppConfig,
+    MonitorSelectionMode, DEFAULT_DISPLAY_ZOOM_PERCENT,
 };
 use crate::monitor::{enumerate_monitors, MonitorInfo};
 use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
@@ -73,6 +74,7 @@ const ID_BTN_OPEN_LOG: i32 = 1021;
 const ID_LBL_HOTKEY_TITLE: i32 = 1022;
 const ID_LBL_HOTKEY_DESC: i32 = 1023;
 const ID_EDIT_HEALTH_URL: i32 = 1024;
+const ID_EDIT_ZOOM: i32 = 1025;
 
 struct SettingsDialogState {
     hwnd: HWND,
@@ -549,10 +551,57 @@ fn build_controls(hwnd: HWND, hinst: isize, f_reg: HFONT, f_bold: HFONT, f_title
         ID_COMBO_MON,
         f_reg,
     );
-    button("Cari ulang layar", 34, 320, 160, ID_BTN_RESCAN);
-    button("Identifikasi layar", 204, 320, 168, ID_BTN_IDENTIFY);
-    button("Simpan & pratinjau", 420, 320, 190, ID_BTN_PREVIEW);
-    note("Gunakan pratinjau untuk menguji tampilan di layar utama. Jika TV terlepas, antrean tidak akan pindah ke layar utama.",379,1111);
+    button("Cari ulang layar", 34, 316, 160, ID_BTN_RESCAN);
+    button("Identifikasi layar", 204, 316, 168, ID_BTN_IDENTIFY);
+    button("Simpan & pratinjau", 420, 316, 190, ID_BTN_PREVIEW);
+    mk(
+        "STATIC",
+        "Skala tampilan TV (%)",
+        0,
+        0,
+        34,
+        360,
+        178,
+        24,
+        1112,
+        f_reg,
+    );
+    mk(
+        "EDIT",
+        "",
+        ES_NUMBER as u32 | WS_TABSTOP | WS_BORDER,
+        WS_EX_CLIENTEDGE,
+        216,
+        356,
+        68,
+        27,
+        ID_EDIT_ZOOM,
+        f_reg,
+    );
+    mk(
+        "STATIC",
+        "(50-200%, 100% = normal)",
+        0,
+        0,
+        294,
+        360,
+        316,
+        24,
+        1113,
+        f_reg,
+    );
+    mk(
+        "STATIC",
+        "Gunakan pratinjau untuk menguji tampilan di layar utama. Jika TV terlepas, antrean tidak akan pindah ke layar utama.",
+        0,
+        0,
+        34,
+        392,
+        576,
+        42,
+        1111,
+        f_reg,
+    );
 
     label("Pengaturan otomatis", 202, 1120);
     for (text, x, y, id) in [
@@ -627,12 +676,15 @@ const PAGES: [&[i32]; 4] = [
     &[
         1110,
         1111,
+        1112,
+        1113,
         ID_RADIO_AUTO,
         ID_RADIO_SPEC,
         ID_COMBO_MON,
         ID_BTN_RESCAN,
         ID_BTN_IDENTIFY,
         ID_BTN_PREVIEW,
+        ID_EDIT_ZOOM,
     ],
     &[
         1120,
@@ -900,6 +952,11 @@ fn refresh_controls(
     set_ctrl_text(hwnd, ID_EDIT_RETRY, &config.retry_interval_secs.to_string());
     set_ctrl_text(
         hwnd,
+        ID_EDIT_ZOOM,
+        &clamp_display_zoom_percent(config.display_zoom_percent).to_string(),
+    );
+    set_ctrl_text(
+        hwnd,
         ID_BTN_PREVIEW,
         if preview_on_primary {
             "Akhiri pratinjau"
@@ -1117,6 +1174,13 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
         .parse::<u32>()
         .unwrap_or(5)
         .clamp(2, 60);
+    let zoom = clamp_display_zoom_percent(
+        get_ctrl_text(hwnd, ID_EDIT_ZOOM)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(DEFAULT_DISPLAY_ZOOM_PERCENT),
+    );
+    set_ctrl_text(hwnd, ID_EDIT_ZOOM, &zoom.to_string());
 
     let existing = AppConfig::load();
     let cfg = AppConfig {
@@ -1130,6 +1194,7 @@ fn save_form_and_apply(hwnd: HWND) -> bool {
         prevent_sleep: is_checked(hwnd, ID_CHK_SLEEP),
         retry_interval_secs: retry,
         display_enabled: is_checked(hwnd, ID_CHK_ENABLED),
+        display_zoom_percent: zoom,
         health_check_url,
         allow_insecure_https_health_check: existing.allow_insecure_https_health_check,
         browser_path,

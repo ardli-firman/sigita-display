@@ -98,8 +98,9 @@ fn configure_palette(cx: &mut App) {
 
 use crate::autostart;
 use crate::config::{
-    normalize_and_validate_url, normalize_optional_url, AppConfig, DisplayStateKind,
-    MonitorSelectionMode, RuntimeStatus,
+    clamp_display_zoom_percent, normalize_and_validate_url, normalize_optional_url, AppConfig,
+    DisplayStateKind, MonitorSelectionMode, RuntimeStatus, DISPLAY_ZOOM_STEP_PERCENT,
+    MAX_DISPLAY_ZOOM_PERCENT, MIN_DISPLAY_ZOOM_PERCENT,
 };
 use crate::host::SETTINGS_WINDOW_TITLE;
 use crate::instance::{self, IpcCommand, IpcResponse};
@@ -1123,6 +1124,37 @@ if primary { return; }
                             )
                     })),
             )
+            // Skala tampilan TV (Zoom WebView2)
+            .child(
+                div()
+                    .w_full()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(setting_stepper_row(
+                        "step-zoom",
+                        "Skala tampilan TV",
+                        "Perkecil jika halaman antrean terpotong atau terlalu besar di TV.",
+                        clamp_display_zoom_percent(self.config.display_zoom_percent),
+                        "%",
+                        muted,
+                        border,
+                        cx.listener(|this, _, _, cx| {
+                            this.config.display_zoom_percent = this
+                                .config
+                                .display_zoom_percent
+                                .saturating_sub(DISPLAY_ZOOM_STEP_PERCENT)
+                                .max(MIN_DISPLAY_ZOOM_PERCENT);
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.display_zoom_percent = (this.config.display_zoom_percent
+                                + DISPLAY_ZOOM_STEP_PERCENT)
+                                .min(MAX_DISPLAY_ZOOM_PERCENT);
+                            cx.notify();
+                        }),
+                    )),
+            )
             // Preview di Layar Utama row
             .child(
                 div()
@@ -2099,7 +2131,11 @@ fn setting_stepper_row(
                         .text_size(px(13.))
                         .font_semibold()
                         .text_center()
-                        .child(format!("{value} {unit}")),
+                        .child(if unit == "%" {
+                            format!("{value}%")
+                        } else {
+                            format!("{value} {unit}")
+                        }),
                 )
                 .child(
                     Button::new(SharedString::from(format!("{id_prefix}-inc")))

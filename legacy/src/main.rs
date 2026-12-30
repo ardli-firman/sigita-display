@@ -470,21 +470,30 @@ impl LegacyHost {
             }
         }
 
+        let target_zoom = config::clamp_display_zoom_percent(self.config.display_zoom_percent);
         let url_changed = self.browser.current_url() != valid_url;
+        let zoom_changed = self.browser.current_zoom_percent() != target_zoom;
         let running = self.browser.is_running();
         let restart_now = force_restart_browser || self.pending_browser_restart;
         self.pending_browser_restart = false;
 
-        if restart_now || url_changed || !running {
+        if restart_now || url_changed || zoom_changed || !running {
             self.cancel_reconnect();
             self.backdrop.hide();
             logger::info(&format!(
-                "Meluncurkan browser ke '{}' di {} (always_on_top={})",
+                "Meluncurkan browser ke '{}' di {} (always_on_top={}, zoom={}%)",
                 valid_url,
                 monitor.short_label(),
-                eff_topmost
+                eff_topmost,
+                target_zoom
             ));
-            match self.browser.launch(&browser_exe, &valid_url, &monitor, eff_topmost) {
+            match self.browser.launch(
+                &browser_exe,
+                &valid_url,
+                &monitor,
+                eff_topmost,
+                target_zoom,
+            ) {
                 Ok(()) => {
                     let (kind, text) = if self.preview_on_primary {
                         (
